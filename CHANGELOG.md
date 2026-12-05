@@ -432,6 +432,26 @@ Test counts: ~5100 collected on a minimal env.
   are configured.
 ### Fixed
 
+- **The MCP tool-count claims in the diagrams and the landing pages follow the
+  server again.**
+  `docs/diagrams/architecture.md`, `docs/architecture.html` and `docs/index.html`
+  still said the server serves 14 tools, with the diagram splitting them 3
+  read-only and 11 mutating, while `tools/list` serves 20 (5 read-only, 15
+  mutating). The counts now read 20 and 5/15 everywhere, and the diagram names
+  all five read-only tools. Caught by
+  `tests/test_mcp_docs.py::test_documented_tool_counts_match_the_server`, which
+  compares every claim about this server against `tools/list`.
+- **Reload tests no longer leave a second `OpenAIAgentAdapter` behind, so the
+  adapter registry test passes in any order.**
+  `tests/test_adapters_openai.py` reloads `continuum.adapters.openai` to
+  exercise the no-SDK fallback. Reloading rebinds the module's classes, while
+  `continuum.adapters` had already cached the lazy export and
+  `tests/test_adapters_registry.py` had already imported `OpenAIAgentAdapter`,
+  so both kept the original class and `get_adapter("openai")`, which resolves
+  lazily, returned the reloaded one: two classes with the same name, and
+  `is` failed. Running the registry test alone hid it. The reload tests now
+  snapshot the module namespace and restore it instead of reloading a second
+  time, so the original identities survive the test.
 - **The StateExtractor seam can carry the trust watermark its base folded
   with (#2039).** `#1933` seeded the watermark for the two shipped resume
   paths, but the exported extraction seam laundered the same way with no way
