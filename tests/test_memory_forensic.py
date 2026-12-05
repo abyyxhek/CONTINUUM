@@ -467,19 +467,24 @@ def test_forensic_lookup_and_join_degraded_arms(
             source=Origin.EXTERNAL_AGENT,
         )
 
-        # Monkeypatch stable_hash to raise TypeError on the unhashable observation payload
+        # Monkeypatch stable_hash to raise TypeError on the unhashable observation payload.
+        # Both forensic loops import stable_hash locally from continuum.security.hashing
+        # at call time, so the patch must target that module.
         orig_stable_hash = stable_hash
+        raised_for: list[object] = []
 
         def _flaky_hash(obj: object) -> str:
             if isinstance(obj, dict) and obj.get("observation") == "unhashable":
+                raised_for.append(obj)
                 raise TypeError("unhashable observation")
             return orig_stable_hash(obj)
 
-        monkeypatch.setattr("continuum.actions.ledger.stable_hash", _flaky_hash)
+        monkeypatch.setattr("continuum.security.hashing.stable_hash", _flaky_hash)
 
         hits = ledger.forensic_lookup("secret_needle_arg")
         assert len(hits) == 1
         assert hits[0]["observation_event"] is None
+        assert raised_for, "expected the patched hash to be attempted on the unhashable observation"
 
         # Cross-run join with one failing run
         ledger_fail = ActionLedger(store, "run_fail")
@@ -607,9 +612,11 @@ def test_forensic_scan_skips_unhashable_and_unreadable_rows(
         )
 
         original_hash = hashing.stable_hash
+        raised_for: list[dict[str, object]] = []
 
         def _flaky_hash(obj: object) -> str:
             if isinstance(obj, dict) and obj.get("observation") == "unhashable":
+                raised_for.append(dict(obj))
                 raise TypeError("unhashable observation")
             return original_hash(obj)
 
@@ -628,8 +635,11 @@ def test_forensic_scan_skips_unhashable_and_unreadable_rows(
         hits = ledger.forensic_lookup("needle")
         assert [hit["rendered_key"] for hit in hits] == ["hashed:abc", "needle_ok"]
         assert all(hit["observation_event"] is None for hit in hits)
+        assert len(raised_for) == 1
 
         join_hits = forensic_join_across_runs(store, "needle")
         assert [hit["rendered_key"] for hit in join_hits] == ["needle_ok"]
         assert join_hits[0]["run_id"] == "run_arms"
         assert join_hits[0]["observation_event"] is None
+        assert len(raised_for) == 2
+        assert all(entry.get("observation") == "unhashable" for entry in raised_for)
