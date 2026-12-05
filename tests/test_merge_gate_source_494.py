@@ -534,3 +534,153 @@ def test_old_code_would_have_passed_incorrectly_new_blocks() -> None:
         assert str(storage.last_sequence("source")) in str(exc.value)
     finally:
         storage.close()
+
+
+def _make_run(storage: SQLiteStorage, run_id: str, events: int = 0) -> None:
+    """Create ``run_id`` with a RUN_STARTED and ``events`` extra progress rows."""
+    storage.create_run(Run(run_id=run_id, goal="merge under test"))
+    storage.append_event(run_id, EventType.RUN_STARTED, {"goal": "merge under test"})
+    for index in range(events):
+        storage.append_event(run_id, EventType.REASONING_SUMMARY, {"summary": f"n{index}"})
+
+
+def _merged_payload(storage: SQLiteStorage, run_id: str) -> dict:
+    """Return the payload of the single RUN_MERGED event on ``run_id``."""
+    merged = [e for e in storage.read_events(run_id) if e.type is EventType.RUN_MERGED]
+    assert len(merged) == 1, f"expected one RUN_MERGED, got {len(merged)}"
+    return dict(merged[0].payload)
+
+
+@pytest.mark.parametrize("reason", ["", "   ", "\t\n"])
+def test_merge_refuses_an_empty_reason(reason: str) -> None:
+    """A merge with no stated reason is refused before anything is appended."""
+    storage = SQLiteStorage(":memory:")
+    try:
+        _make_run(storage, "target")
+        with pytest.raises(ValueError, match="a merge needs a stated reason"):
+            approve_merge(storage, "target", reason=reason)
+        # The refusal happened before the write.
+        assert not [e for e in storage.read_events("target") if e.type is EventType.RUN_MERGED]
+    finally:
+        storage.close()
+
+
+def test_merge_refuses_a_run_into_itself() -> None:
+    """``source_run_id == run_id`` is refused regardless of a valid reason."""
+    storage = SQLiteStorage(":memory:")
+    try:
+        _make_run(storage, "only")
+        with pytest.raises(ValueError, match="cannot merge a run into itself"):
+            approve_merge(storage, "only", reason="self", source_run_id="only")
+    finally:
+        storage.close()
+
+
+def test_merge_refuses_a_negative_anchor_sequence() -> None:
+    """A negative target anchor names a sequence that cannot exist."""
+    storage = SQLiteStorage(":memory:")
+    try:
+        _make_run(storage, "target", events=2)
+        with pytest.raises(ValueError, match="anchor_sequence must be non-negative, got -1"):
+            approve_merge(storage, "target", reason="backwards", anchor_sequence=-1)
+    finally:
+        storage.close()
+
+
+def test_merge_refuses_a_target_anchor_beyond_the_head() -> None:
+    """An anchor past the target's head is outside the history being edited."""
+    storage = SQLiteStorage(":memory:")
+    try:
+        _make_run(storage, "target")
+        with pytest.raises(ValueError, match="beyond run 'target' head"):
+            approve_merge(storage, "target", reason="ahead", anchor_sequence=9999)
+    finally:
+        storage.close()
+
+
+def test_merge_refuses_a_negative_source_anchor_sequence() -> None:
+    """The source anchor is bounds-checked like the target anchor."""
+    storage = SQLiteStorage(":memory:")
+    try:
+        _make_run(storage, "target")
+        _make_run(storage, "source", events=1)
+        with pytest.raises(ValueError, match="source_anchor_sequence must be non-negative, got -1"):
+            approve_merge(
+                storage,
+                "target",
+                reason="backwards",
+                source_run_id="source",
+                source_anchor_sequence=-1,
+            )
+    finally:
+        storage.close()
+
+
+def test_merge_refuses_a_source_anchor_beyond_the_source_head() -> None:
+    """A source anchor past the source's head is not part of its history."""
+    storage = SQLiteStorage(":memory:")
+    try:
+        _make_run(storage, "target")
+        _make_run(storage, "source")
+        with pytest.raises(ValueError, match="beyond run 'source' head"):
+            approve_merge(
+                storage,
+                "target",
+                reason="ahead",
+                source_run_id="source",
+                source_anchor_sequence=9999,
+            )
+    finally:
+        storage.close()
+
+
+def test_explicit_source_anchor_sequence_is_recorded_on_the_merge_event() -> None:
+    """An explicit source anchor is carried verbatim into RUN_MERGED.
+
+    Without the explicit branch the payload would fall back to the source
+    run's latest checkpoint sequence, so a reviewer could not tell which
+    common ancestor the merge was actually gated on.
+    """
+    storage = SQLiteStorage(":memory:")
+    try:
+        _make_run(storage, "target", events=2)
+        _make_run(storage, "source", events=2)
+        assert storage.last_sequence("source") == 3
+
+        approve_merge(
+            storage,
+            "target",
+            reason="take the source history",
+            source_run_id="source",
+            anchor_sequence=1,
+            source_anchor_sequence=2,
+        )
+
+        payload = _merged_payload(storage, "target")
+        assert payload["source_anchor_sequence"] == 2
+        assert payload["source_run_id"] == "source"
+        assert payload["target_anchor_sequence"] == 1
+        assert payload["reason"] == "take the source history"
+        assert payload["edit_type"] == "merge"
+    finally:
+        storage.close()
+
+
+def test_merge_without_a_source_records_the_target_anchor() -> None:
+    """The target-only path still writes anchor, head and reason."""
+    storage = SQLiteStorage(":memory:")
+    try:
+        _make_run(storage, "target", events=2)
+
+        approve_merge(storage, "target", reason="local repair", anchor_sequence=1)
+
+        payload = _merged_payload(storage, "target")
+        assert payload["anchor_sequence"] == 1
+        assert payload["source_run_id"] is None
+        # The recorded head is the one the merge was gated on, before the
+        # RUN_MERGED event itself was appended.
+        assert payload["candidate_sequence"] == 3
+        assert storage.last_sequence("target") == 4
+        assert payload["reason"] == "local repair"
+    finally:
+        storage.close()

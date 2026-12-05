@@ -432,6 +432,18 @@ Test counts: ~5100 collected on a minimal env.
   are configured.
 ### Fixed
 
+- **Merge validation refusals, dashboard empty sections, and the DOT export are
+  now covered (#2190, #2192, #2194).**
+  `tests/test_merge_gate_source_494.py` drives `approve_merge`'s refusals (a
+  blank reason, a self-merge, and target and source anchors that are negative
+  or past the run head) and pins that an explicit `source_anchor_sequence` is
+  recorded verbatim on `RUN_MERGED`. `tests/test_observability.py` covers the
+  negative-duration guard on `record_time`, `Metrics.reset`, and the dashboard's
+  empty-statuses and uncertain-side-effects sections.
+  `tests/test_provenance_graph.py` covers `to_dot` (header, per-origin fill
+  colours, edges, quote escaping), a diamond dependency visited once, a
+  `caused_by` that names no node, and the deduplication in `downstream_of`.
+  Tests only, no runtime change.
 - **The StateExtractor seam can carry the trust watermark its base folded
   with (#2039).** `#1933` seeded the watermark for the two shipped resume
   paths, but the exported extraction seam laundered the same way with no way

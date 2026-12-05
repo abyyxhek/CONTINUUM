@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 from continuum.events import EventType
 from continuum.models import Origin, Run, StateStatus
@@ -14,6 +15,7 @@ from continuum.provenance.graph import (
     ProvenanceNode,
     build_provenance_graph,
     downstream_of,
+    to_dot,
 )
 from continuum.storage.sqlite import SQLiteStorage
 
@@ -417,3 +419,130 @@ def test_precompact_hook_defaults_are_none_when_payload_omits_them():
     assert entry["retained_events"] is None
     assert entry["compacted_events"] is None
     assert entry["summary"] is None
+
+
+def _node_with_origin(event_id: str, origin: Origin, sequence: int = 1) -> ProvenanceNode:
+    """Build a bare node carrying ``origin`` (colour/label tests, issue #2194)."""
+    return ProvenanceNode(
+        event_id=event_id,
+        sequence=sequence,
+        type=EventType.EVIDENCE_ADDED,
+        origin=origin,
+        status=StateStatus.VALID,
+        payload={},
+    )
+
+
+def test_to_dot_emits_a_colored_digraph_with_edges() -> None:
+    """``to_dot`` renders one node line per node and one edge line per edge (#2194).
+
+    The DOT export is the graph's only visualisation surface, so a malformed
+    header, a missing colour or an unescaped label ships a file Graphviz
+    rejects. Nothing exercised it before this test.
+    """
+    graph = ProvenanceGraph()
+    graph.add_node(_node_with_origin("aaaa1111", Origin.DETERMINISTIC, sequence=1))
+    graph.add_node(_node_with_origin("bbbb2222", Origin.LLM, sequence=2))
+    graph.add_node(_node_with_origin("cccc3333", Origin.HUMAN, sequence=3))
+    graph.add_edge("aaaa1111", "bbbb2222")
+    graph.add_edge("bbbb2222", "cccc3333")
+
+    dot = to_dot(graph)
+
+    assert dot.startswith("digraph provenance {")
+    assert dot.endswith("}")
+    assert "rankdir=LR;" in dot
+    # One fill colour per origin, taken from the shared table.
+    assert 'fillcolor="lightblue"' in dot
+    assert 'fillcolor="gold"' in dot
+    assert 'fillcolor="lightgreen"' in dot
+    # Directed edges are spelled parent -> child.
+    assert '  "aaaa1111" -> "bbbb2222";' in dot
+    assert '  "bbbb2222" -> "cccc3333";' in dot
+    # Every node appears exactly once, in sequence order.
+    assert [line for line in dot.splitlines() if line.startswith('  "aaaa1111" [label')] != []
+    assert dot.index('"aaaa1111" [label') < dot.index('"bbbb2222" [label')
+
+
+def test_to_dot_escapes_quotes_in_a_node_label() -> None:
+    """A label containing a quote must be escaped, not emitted raw (#2194).
+
+    ``to_dot`` escapes quotes so an id that carries one cannot close the
+    attribute early and produce invalid DOT.
+    """
+    graph = ProvenanceGraph()
+    graph.add_node(_node_with_origin('quo"te01', Origin.DETERMINISTIC))
+
+    dot = to_dot(graph)
+
+    # Only the label attribute is escaped; the assertion looks at that line so
+    # the node id, which is quoted separately, cannot satisfy it by accident.
+    label_lines = [line for line in dot.splitlines() if "[label=" in line]
+    assert len(label_lines) == 1
+    assert 'quo\\"te01' in label_lines[0]
+
+
+def test_downstream_visits_a_diamond_once() -> None:
+    """A diamond dependency yields each reachable node once (#2194).
+
+    A -> B, A -> C, B -> D, C -> D is the shape two converging evidence
+    chains produce. Without the visited set, D is emitted twice and every
+    caller that renders the result double-counts the impact.
+    """
+    graph = ProvenanceGraph()
+    for event_id in ("A", "B", "C", "D"):
+        graph.add_node(_node_with_origin(event_id, Origin.DETERMINISTIC))
+    graph.add_edge("A", "B")
+    graph.add_edge("A", "C")
+    graph.add_edge("B", "D")
+    graph.add_edge("C", "D")
+
+    downstream = graph.downstream("A")
+
+    assert sorted(downstream) == ["B", "C", "D"]
+    assert len(downstream) == len(set(downstream))
+    # Walking the reverse links upwards from D reaches A once as well.
+    assert sorted(graph.reverse_edges["D"]) == ["B", "C"]
+
+
+def test_build_graph_ignores_a_caused_by_that_names_no_node() -> None:
+    """A ``caused_by`` naming an unknown id contributes no edge (#2194).
+
+    Older logs can hold a reference to an event the graph never turned into
+    a node, so the fold filters it instead of inventing an edge or raising.
+    """
+    # Storage refuses an unknown ``caused_by`` at write time, so the fold's
+    # tolerance is only reachable with rows that predate that validation.
+    # Feed the fold bare records shaped like the events it reads.
+    known = SimpleNamespace(
+        event_id="ev-known",
+        sequence=1,
+        type=EventType.EVIDENCE_ADDED,
+        source=Origin.DETERMINISTIC,
+        payload={"evidence_id": "ev1", "caused_by": ["no-such-event-id"]},
+    )
+
+    graph = build_provenance_graph([known])
+
+    assert len(graph.nodes) == 1
+    assert graph.edges == {"ev-known": []}
+    assert graph.reverse_edges == {"ev-known": []}
+
+
+def test_downstream_of_deduplicates_multiple_matching_start_events() -> None:
+    """Two payload ids matching the same evidence return the tail once (#2194)."""
+    storage = SQLiteStorage(":memory:")
+    run_id = "run_downstream_dedupe"
+    storage.create_run(Run(run_id=run_id, goal="g"))
+    first = storage.append_event(run_id, EventType.EVIDENCE_ADDED, {"evidence_id": "ev_dup"})
+    second = storage.append_event(run_id, EventType.EVIDENCE_ADDED, {"evidence_id": "ev_dup"})
+    tail = storage.append_event(
+        run_id,
+        EventType.DECISION_CREATED,
+        {"decision": "d", "caused_by": [first.event_id, second.event_id]},
+    )
+
+    graph = build_provenance_graph(storage.read_events(run_id))
+    nodes = downstream_of(graph, "ev_dup")
+
+    assert [n.event_id for n in nodes] == [tail.event_id]

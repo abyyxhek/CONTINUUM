@@ -328,3 +328,83 @@ def test_render_dashboard_marks_partial_as_degraded_not_unknown() -> None:
     out = render_dashboard(decision)
     assert f"  {partial_symbol} goal: partial" in out
     assert f"  {unknown_symbol} goal: partial" not in out
+
+
+def test_record_time_rejects_a_negative_duration() -> None:
+    """A negative elapsed time is a measurement bug, not a value to store (#2192).
+
+    ``record_time`` guards the sign so a caller that subtracts its timestamps
+    backwards fails loudly instead of silently shrinking a timer.
+    """
+    import pytest
+
+    metrics = Metrics()
+    with pytest.raises(ValueError, match="elapsed time may not be negative"):
+        metrics.record_time("validate", -0.5)
+    assert "validate" not in metrics.timers
+
+
+def test_reset_clears_all_three_metric_maps() -> None:
+    """``reset`` empties counters, timers and gauges in place (#2192)."""
+    metrics = Metrics()
+    metrics.increment(CHECKPOINTS_CREATED, 2)
+    metrics.record_time("validate", 1.25)
+    metrics.set_gauge("validation.invalid", 3)
+
+    metrics.reset()
+
+    assert metrics.snapshot() == {"counters": {}, "timers": {}, "gauges": {}}
+
+
+def test_render_dashboard_without_statuses_uncertain_actions_or_rationale() -> None:
+    """The dashboard degrades cleanly when the decision carries less (#2192).
+
+    An empty validation report, a set of uncertain side effects and no
+    rationale are all reachable: the first two must still render, and the
+    third must omit its section entirely rather than print an empty header.
+    """
+    state = SemanticState(run_id="run_sparse", goal=Goal(description="sparse"))
+    contract = RecoveryContract(
+        run_id="run_sparse",
+        checkpoint_version=1,
+        recovery_status=RecoverySafety.BLOCKED,
+        verified=[],
+        invalidated=[],
+        required_actions=[],
+        next_allowed_action=None,
+    )
+    validation = ValidationOutcome(
+        state=state,
+        report=StateValidationResult(
+            run_id="run_sparse",
+            checkpoint_version=1,
+            statuses=[],
+            safe_to_resume=False,
+        ),
+        environment_diff=EnvironmentDiff(),
+    )
+    restored = RestoredRun(
+        run_id="run_sparse", state=state, checkpoint=None, pending_events=0, replayed=True
+    )
+    uncertain = (
+        Action(run_id="run_sparse", action_type="github.create_issue", status=ActionStatus.UNKNOWN),
+        Action(run_id="run_sparse", action_type="send_email", status=ActionStatus.FAILED),
+    )
+    decision = RecoveryDecision(
+        run_id="run_sparse",
+        mode=RecoveryMode.WAIT,
+        contract=contract,
+        plan=RepairPlan(),
+        validation=validation,
+        restored=restored,
+        uncertain_actions=uncertain,
+        rationale=(),
+    )
+
+    out = render_dashboard(decision)
+
+    assert "  (no components validated)" in out
+    assert "UNCERTAIN SIDE EFFECTS" in out
+    assert "  [??] github.create_issue (unknown)" in out
+    assert "  [??] send_email (failed)" in out
+    assert "RATIONALE" not in out
