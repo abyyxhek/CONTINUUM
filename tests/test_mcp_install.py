@@ -651,6 +651,30 @@ def test_the_baked_registration_connects_from_a_foreign_cwd(
     env["PATH"] = os.pathsep.join(
         p for p in env.get("PATH", "").split(os.pathsep) if p and Path(p) != SCRIPTS_DIR
     )
+
+    # The baked entry point imports whatever ``continuum`` this environment
+    # resolves, and that is not always the tree under test: an editable install
+    # can point at another clone, and a relative PYTHONPATH stops resolving at
+    # all once the child runs from a foreign cwd. The tool count it serves is
+    # then that copy's, so the assertion below would compare this branch's
+    # expectations against unrelated code. Resolve it the way the child will and
+    # skip when it is not this checkout; the install itself is still covered by
+    # the read-back tests above.
+    resolved = subprocess.run(
+        [sys.executable, "-c", "import continuum; print(continuum.__file__)"],
+        cwd=foreign,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    tree = Path(__file__).resolve().parents[1] / "src" / "continuum"
+    if Path(resolved).resolve().parent != tree.resolve():
+        pytest.skip(
+            f"the installed entry point imports {resolved}, not this checkout ({tree}); "
+            "reinstall with pip install -e . or run with an absolute PYTHONPATH"
+        )
+
     proc = subprocess.Popen(
         command,
         stdin=subprocess.PIPE,
