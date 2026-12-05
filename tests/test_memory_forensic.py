@@ -548,14 +548,12 @@ def test_forensic_scan_skips_unhashable_and_unreadable_rows(
 ) -> None:
     """The scan's skip arms are reachable, and the real ones are taken (#2100).
 
-    ``test_forensic_lookup_and_join_degraded_arms`` patches
-    ``continuum.actions.ledger.stable_hash``, but both forensic loops import the
-    hash locally from ``continuum.security.hashing`` at call time, so that patch
-    never reached them and the unhashable-observation arm stayed dark. This test
-    patches the module the import actually reads, and drives the three other
-    skip arms the scan documents: the raw-key fallback, the arguments fallback
-    that raises on a non-mapping action, and an action that matches the needle
-    but fails ``Action.model_validate``.
+    Both forensic loops import ``stable_hash`` locally from
+    ``continuum.security.hashing`` at call time, so the unhashable-observation
+    arm is exercised by patching that module (not ``continuum.actions.ledger``).
+    This test drives the remaining skip arms the scan documents: the raw-key
+    fallback, the arguments fallback that raises on a non-mapping action, and an
+    action that matches the needle but fails ``Action.model_validate``.
 
     The point of each arm is that one unreadable row must not cost the caller
     the readable ones, so every case asserts the surviving hit is still returned.
