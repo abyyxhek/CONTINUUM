@@ -432,6 +432,19 @@ Test counts: ~5100 collected on a minimal env.
   are configured.
 ### Fixed
 
+- **The forensic scan's skip arms are covered, and its existing test was
+  patching the wrong symbol (#2100).**
+  `tests/test_memory_forensic.py` already had a degraded-arms test, but it
+  patched `continuum.actions.ledger.stable_hash` while both forensic loops
+  import the hash locally from `continuum.security.hashing` at call time, so
+  the patch never reached them and the unhashable-observation arm never ran.
+  The new `test_forensic_scan_skips_unhashable_and_unreadable_rows` patches the
+  module the import actually reads and drives the three other skip arms: the
+  raw-key fallback in `forensic_lookup`, the arguments fallback raising on a
+  non-mapping action, and a row that matches the needle but then fails
+  `Action.model_validate`. `forensic_lookup` and `forensic_join_across_runs` now
+  have no uncovered statements in either function, and each case asserts the
+  readable rows still come back. Tests only, no runtime change.
 - **The StateExtractor seam can carry the trust watermark its base folded
   with (#2039).** `#1933` seeded the watermark for the two shipped resume
   paths, but the exported extraction seam laundered the same way with no way

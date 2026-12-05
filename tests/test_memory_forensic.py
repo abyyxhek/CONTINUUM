@@ -536,3 +536,100 @@ def test_forensic_lookup_and_join_degraded_arms(
             )
             is None
         )
+
+
+def test_forensic_scan_skips_unhashable_and_unreadable_rows(
+    tmp_path: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The scan's skip arms are reachable, and the real ones are taken (#2100).
+
+    ``test_forensic_lookup_and_join_degraded_arms`` patches
+    ``continuum.actions.ledger.stable_hash``, but both forensic loops import the
+    hash locally from ``continuum.security.hashing`` at call time, so that patch
+    never reached them and the unhashable-observation arm stayed dark. This test
+    patches the module the import actually reads, and drives the three other
+    skip arms the scan documents: the raw-key fallback, the arguments fallback
+    that raises on a non-mapping action, and an action that matches the needle
+    but fails ``Action.model_validate``.
+
+    The point of each arm is that one unreadable row must not cost the caller
+    the readable ones, so every case asserts the surviving hit is still returned.
+    """
+    import continuum.security.hashing as hashing
+    from continuum.actions.ledger import ActionLedger, forensic_join_across_runs
+    from continuum.events import EventType
+    from continuum.models import Action, ActionStatus, Origin, Run
+    from continuum.storage.sqlite import SQLiteStorage
+
+    valid_action = Action(
+        run_id="run_arms",
+        action_type="mem_write",
+        arguments={"note": "unrelated"},
+        status=ActionStatus.COMPLETED,
+    ).model_dump(mode="json")
+
+    db_path = str(tmp_path / "forensic_arms.db")
+    with SQLiteStorage(db_path) as store:
+        store.create_run(Run(run_id="run_arms", goal="forensic arms"))
+        store.append_event("run_arms", EventType.RUN_STARTED, {"goal": "forensic arms"})
+
+        # 1. A PERCEPTION_OBSERVED payload the hash refuses: skipped from the index.
+        store.append_event(
+            "run_arms",
+            EventType.PERCEPTION_OBSERVED,
+            {"observation": "unhashable"},
+            source=Origin.DETERMINISTIC,
+        )
+
+        # 2. Only the raw stored key carries the needle, so the rendered_key
+        #    check misses and the raw-key fallback has to find it.
+        store.append_event(
+            "run_arms",
+            EventType.ACTION_RECORDED,
+            {"rendered_key": "hashed:abc", "key": "mem:needle_key", "action": valid_action},
+            source=Origin.EXTERNAL_AGENT,
+        )
+
+        # 3. A non-mapping action makes the arguments fallback raise.
+        store.append_event(
+            "run_arms",
+            EventType.ACTION_RECORDED,
+            {"rendered_key": "hashed:xyz", "action": "not-a-dict"},
+            source=Origin.EXTERNAL_AGENT,
+        )
+
+        # 4. Matches the needle, then fails Action validation: skipped, not fatal.
+        store.append_event(
+            "run_arms",
+            EventType.ACTION_RECORDED,
+            {"rendered_key": "needle_bad", "action": {"not_a_valid": "action"}},
+            source=Origin.EXTERNAL_AGENT,
+        )
+
+        original_hash = hashing.stable_hash
+
+        def _flaky_hash(obj: object) -> str:
+            if isinstance(obj, dict) and obj.get("observation") == "unhashable":
+                raise TypeError("unhashable observation")
+            return original_hash(obj)
+
+        # 5. A readable hit on the rendered key. The join has no raw-key
+        #    fallback, so this is the row it is expected to find.
+        store.append_event(
+            "run_arms",
+            EventType.ACTION_RECORDED,
+            {"rendered_key": "needle_ok", "action": valid_action},
+            source=Origin.EXTERNAL_AGENT,
+        )
+
+        monkeypatch.setattr(hashing, "stable_hash", _flaky_hash)
+
+        ledger = ActionLedger(store, "run_arms")
+        hits = ledger.forensic_lookup("needle")
+        assert [hit["rendered_key"] for hit in hits] == ["hashed:abc", "needle_ok"]
+        assert all(hit["observation_event"] is None for hit in hits)
+
+        join_hits = forensic_join_across_runs(store, "needle")
+        assert [hit["rendered_key"] for hit in join_hits] == ["needle_ok"]
+        assert join_hits[0]["run_id"] == "run_arms"
+        assert join_hits[0]["observation_event"] is None
