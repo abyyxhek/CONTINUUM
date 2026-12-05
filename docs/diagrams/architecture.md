@@ -32,7 +32,7 @@ flowchart TB
     subgraph seams["Five integration seams"]
         direction TB
         ad["1. In-process adapters<br/>adapters/, intercept_action and wrap_tool"]
-        mcp["2. MCP stdio server<br/>mcp/server.py, 20 tools, caller allowlist,<br/>deny by default"]
+        mcp["2. MCP stdio server<br/>mcp/server.py, caller allowlist,<br/>deny by default"]
         hooks["3. CLI lifecycle hooks<br/>hooks.py and clienthooks.py"]
         gw["4. HTTP gateway<br/>gateway.py, claim before fire over HTTP"]
         otel["5. OTel bridge<br/>otel.py, spans become evidence"]
