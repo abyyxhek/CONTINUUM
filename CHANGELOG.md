@@ -443,10 +443,13 @@ Test counts: ~5100 collected on a minimal env.
   hook cannot resolve without an activated venv, so that one case skips with a
   reason. `tests/test_mcp_doctor.py` skips the venv-symlink case when the OS
   refuses to create a symlink (`WinError 1314` needs Developer Mode or an
-  administrator). `tests/test_mcp_install.py` skips the spawned entry point when
-  the installed distribution imports a different checkout, which is what a
-  worktree with a relative `PYTHONPATH` produces, instead of comparing this
-  branch's tool count against another copy's server.
+  administrator).   `tests/test_mcp_install.py` skips the spawned entry point only when a
+  relative `PYTHONPATH` resolves this tree from the repo root but not from the
+  child's cwd, which is the worktree case and still tests this tree's code. When
+  the install does not use this tree from the root either, it fails with that
+  diagnosis instead, so a misdirected or stale install cannot hide behind a
+  skip. `tests/test_mcp_recovery_tools.py` is also reformatted, which
+  `ruff format --check` had been failing on `main`.
 - **The StateExtractor seam can carry the trust watermark its base folded
   with (#2039).** `#1933` seeded the watermark for the two shipped resume
   paths, but the exported extraction seam laundered the same way with no way
