@@ -80,15 +80,15 @@ Thin wrappers that translate a framework's native loop into CONTINUUM calls.
 These are optional. An agent can also call the SDK or MCP server directly.
 
 ### 3.3 MCP server (stdio, deny by default)
-A Model Context Protocol server exposing 13 tools. It is read-only by default.
+A Model Context Protocol server exposing 20 tools. It is read-only by default.
 - Read-only tools (3): continuum_validate, continuum_resume,
   continuum_list_actions.
-- Mutating tools (10): continuum_record_progress, continuum_checkpoint,
+- Mutating tools (11): continuum_record_progress, continuum_checkpoint,
   continuum_record_summary, continuum_record_plan, continuum_confirm,
-  continuum_intercept_action, continuum_complete_action, continuum_fail_action,
-  continuum_reconcile_action, continuum_compensate_action.
-(Every MCP tool name is prefixed with "continuum_" so it never collides
-with a host tool's own tool names.)
+  continuum_complete_run, continuum_intercept_action, continuum_complete_action,
+  continuum_fail_action, continuum_reconcile_action, continuum_compensate_action.
+  (Every MCP tool name is prefixed with "continuum_" so it never collides
+  with a host tool's own tool names.)
 An auth gate restricts mutating tools to an allowlist. The primary
 environment variable is CONTINUUM_MCP_ALLOW; CONTINUUM_MCP_MUTATING_CLIENTS
 is kept only as a backward-compatible alias. A per-project file
@@ -106,7 +106,7 @@ Turn agent output into structured state deltas.
 - Append-only, hash-chained: each event stores the digest of the prior event,
   so tampering is detectable.
 - verify() re-walks the chain and localizes the first corrupted event.
-- 57 event types span the full lifecycle. The complete set:
+- 60 event types span the full lifecycle. The complete set:
   RUN_STARTED, RUN_COMPLETED, RUN_ABORTED, TASK_UPDATED,
   RUN_FORKED, RUN_RESTORED, RUN_MERGED, TOOL_CALLED,
   TOOL_COMPLETED, TOOL_FAILED, DECISION_CREATED,
@@ -125,7 +125,8 @@ Turn agent output into structured state deltas.
   PLAN_UPSERT, MEMORY_TOMBSTONED, NOTIFICATION_SENT,
   NOTIFICATION_FAILED, PRECOMPACT_HOOK, SUBAGENT_SPAWNED,
   SUBAGENT_COMPLETED, SUBAGENT_FAILED,
-  CONSTRAINT_PINS_VERIFIED, CONSTRAINT_PIN_DROPPED.
+  CONSTRAINT_PINS_VERIFIED, CONSTRAINT_PIN_DROPPED,
+  REVIEW_PARKED, REVIEW_BATCH_APPROVED, FATIGUE_SIGNAL_RECORDED.
 - Every state component traces to its origin event (provenance).
 
 ### 3.6 State Engine (semantic projection)
@@ -288,7 +289,7 @@ Third tier: one large container labeled "CONTINUUM SDK". Inside it, a 3x3 grid:
   Row 2: State Engine, Checkpoint Manager, Environment
   Row 3: Validator, Recovery Engine, Security
   Place a pill at the top-right of the SDK container: "MCP server: deny by
-  default, 13 tools (3 read-only, 10 mutating)".
+  default, 20 tools (5 read-only, 15 mutating)".
 Fourth tier: two boxes side by side: "Durable Storage (SQLite, WAL)" and
   "External Systems (GitHub, email, APIs)".
 Bottom tier: one centered box "Resume (bounded recovery context)".

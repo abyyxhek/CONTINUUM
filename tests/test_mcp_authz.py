@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -34,8 +35,11 @@ from continuum.mcp.authz import (
     NotAuthenticated,
     NotAuthorized,
     UnknownCaller,
+    _extract_auth_token,
+    _parse_client_tokens,
     caller_name,
     load_auth,
+    load_client_policy,
     load_confirm,
     load_policy,
     token_from,
@@ -70,6 +74,7 @@ MUTATING_CALLS: dict[str, dict[str, Any]] = {
     },
     "continuum_compensate_action": {"run_id": "run_1", "action_key": "k"},
     "continuum_confirm": {"run_id": "run_1"},
+    "continuum_complete_run": {"run_id": "run_1"},
     "continuum_record_summary": {
         "run_id": "run_1",
         "plan_stack": ["step"],
@@ -79,9 +84,19 @@ MUTATING_CALLS: dict[str, dict[str, Any]] = {
         "plan_id": "plan-1",
         "units": [{"id": "u1", "title": "t", "status": "pending"}],
     },
+    "continuum_fork": {"run_id": "run_1", "reason": "branch"},
+    "continuum_restore": {"run_id": "run_1", "reason": "revert", "anchor": 0},
+    "continuum_rewind": {"run_id": "run_1", "to_checkpoint": "1", "dry_run": True},
+    "continuum_amend": {"run_id": "run_1", "operation": "remove", "target_event_id": "ev_1"},
 }
 MUTATING = list(MUTATING_CALLS)
-READ_ONLY = ["continuum_validate", "continuum_resume", "continuum_list_actions"]
+READ_ONLY = [
+    "continuum_validate",
+    "continuum_resume",
+    "continuum_list_actions",
+    "continuum_assess_recovery",
+    "continuum_recovery_advisory",
+]
 
 
 @pytest.fixture
@@ -624,6 +639,28 @@ def test_a_malformed_policy_file_raises_rather_than_guessing(tmp_path: Path) -> 
         load_policy(root=tmp_path, env={})
 
 
+@pytest.mark.parametrize(
+    ("payload", "expected_match"),
+    [
+        ("123", 'must be a list of client names or an object with an "allow" key'),
+        ('"string-root"', 'must be a list of client names or an object with an "allow" key'),
+        (json.dumps({"allow": [ALLOWED], "aliases": [123]}), "'aliases' must be a list of strings"),
+        (
+            json.dumps({"allow": [ALLOWED], "aliases": 456}),
+            "'aliases' must be a string or a list of strings",
+        ),
+    ],
+)
+def test_load_client_policy_schema_validation_refusals(
+    tmp_path: Path, payload: str, expected_match: str
+) -> None:
+    path = tmp_path / POLICY_FILENAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(payload, encoding="utf-8")
+    with pytest.raises(ValueError, match=expected_match):
+        load_client_policy(path)
+
+
 # --- reading the caller's identity ------------------------------------------ #
 
 
@@ -934,6 +971,23 @@ def test_load_auth_rejects_malformed_client_tokens() -> None:
         load_auth(env={CLIENT_TOKENS_ENV_VAR: "no-colon-here"})
 
 
+@pytest.mark.parametrize("malformed", [":secret", "name:", "  :secret", "client:  "])
+def test_parse_client_tokens_rejects_empty_name_or_secret(malformed: str) -> None:
+    with pytest.raises(ValueError, match="needs a non-empty name and secret"):
+        _parse_client_tokens(malformed)
+
+
+def test_load_auth_with_explicit_tokens_argument() -> None:
+    policy = load_auth(tokens={"test_agent": "secret123"})
+    assert policy.source == "argument"
+    assert not policy.disabled
+    assert policy.tokens == {"test_agent": "secret123"}
+    assert policy.expected is None
+    policy.verify("test_agent", "secret123")
+    with pytest.raises(NotAuthenticated):
+        policy.verify("test_agent", "wrong_secret")
+
+
 def test_load_auth_per_client_tokens_win_over_shared_secret_env() -> None:
     auth = load_auth(
         env={
@@ -951,6 +1005,28 @@ def test_token_from_reads_the_handshake_meta() -> None:
     assert token_from(fake_context(ALLOWED, auth_token="tok")) == "tok"
     assert token_from(fake_context(ALLOWED)) is None
     assert token_from(None) is None
+
+
+def test_extract_auth_token_handles_malformed_context() -> None:
+    # Context without session attribute or where context.session raises AttributeError
+    assert _extract_auth_token(SimpleNamespace()) is None
+
+    # context.session where client_params is missing or raises AttributeError
+    assert _extract_auth_token(SimpleNamespace(session=SimpleNamespace())) is None
+
+    class ExplodingSession:
+        @property
+        def client_params(self) -> Any:
+            raise AttributeError("no client params")
+
+    assert _extract_auth_token(SimpleNamespace(session=ExplodingSession())) is None
+
+    # params.meta is present but not a dictionary (e.g. a string or list)
+    for bad_meta in ["not_a_dict", [1, 2, 3], 123, True]:
+        params = SimpleNamespace(meta=bad_meta)
+        context = SimpleNamespace(session=SimpleNamespace(client_params=params))
+        assert _extract_auth_token(context) is None
+        assert token_from(context) is None
 
 
 # --- authentication through the server -------------------------------------- #

@@ -11,6 +11,7 @@ is plumbing by comparison.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sqlite3
@@ -30,18 +31,21 @@ from continuum.mcp.authz import (
     CLIENT_TOKENS_ENV_VAR,
     CONFIRM_ENV_VAR,
     AuthorizationPolicy,
+    AuthPolicy,
+    ConfirmPolicy,
 )
 from continuum.mcp.server import (
     DEFAULT_DB,
     ContinuumMCP,
     _open_server_storage,
+    _reject_reused_confirmation_secret,
     build_server,
     main,
     resolve_database,
 )
-from continuum.models import ActionStatus, Origin, RecoveryMode, Run
+from continuum.models import ActionStatus, Origin, RecoveryMode, Run, RunStatus
 from continuum.state.semantic import project
-from continuum.storage import RunNotFound, SQLiteStorage
+from continuum.storage import ConcurrentWriteError, RunNotFound, SQLiteStorage
 from tests.mcp_helpers import fake_context as _ctx
 
 TEST_CLIENT = "pytest-client"
@@ -118,6 +122,12 @@ async def test_every_tool_is_registered(server_ctx: tuple[Any, Any]) -> None:
         "continuum_checkpoint",
         "continuum_validate",
         "continuum_resume",
+        "continuum_assess_recovery",
+        "continuum_recovery_advisory",
+        "continuum_fork",
+        "continuum_restore",
+        "continuum_rewind",
+        "continuum_amend",
         "continuum_intercept_action",
         "continuum_complete_action",
         "continuum_fail_action",
@@ -125,6 +135,7 @@ async def test_every_tool_is_registered(server_ctx: tuple[Any, Any]) -> None:
         "continuum_compensate_action",
         "continuum_list_actions",
         "continuum_confirm",
+        "continuum_complete_run",
         "continuum_record_summary",
         "continuum_record_plan",
     }
@@ -316,6 +327,122 @@ async def test_record_plan_upserts_units_and_rejects_bad_payloads(
             },
             context=_ctx(TEST_CLIENT),
         )
+
+
+# --- bounded reasoning summaries (issue #235) ------------------------------ #
+
+
+@pytest.mark.asyncio
+async def test_record_summary_stores_the_summary_and_stamps_provenance(
+    server_ctx: tuple[Any, Any],
+) -> None:
+    """A summary lands as one REASONING_SUMMARY event, provenance clamped."""
+    server, ctx = server_ctx
+    await seed_run(server)
+    summary = {
+        "plan_stack": ["fix the fold cache", "re-check the anchor"],
+        "decisions": [{"what": "drop the positional branch", "why": "it names post-cascade work"}],
+        "open_questions": ["does the pg engine see the same tail?"],
+        "working_set": ["src/continuum/actions/ledger.py"],
+        "note": "two defects left",
+    }
+    payload = await call(
+        server,
+        "continuum_record_summary",
+        run_id="run_1",
+        plan_stack=summary["plan_stack"],
+        decisions=summary["decisions"],
+        open_questions=summary["open_questions"],
+        working_set=summary["working_set"],
+        note=summary["note"],
+        pinning={"model_id": "atria-dawn", "policy_version": "42"},
+    )
+
+    assert payload["recorded"] is True
+    assert payload["run_id"] == "run_1"
+    assert payload["bytes"] == len(json.dumps(summary, ensure_ascii=False))
+
+    events = [e for e in ctx.storage.read_events("run_1") if e.type is EventType.REASONING_SUMMARY]
+    assert len(events) == 1, f"expected one REASONING_SUMMARY event, got {len(events)}"
+    event = events[0]
+    assert event.sequence == payload["sequence"]
+    assert event.source is Origin.EXTERNAL_AGENT
+    assert event.payload["derived_origin"] == "external_agent"
+    assert event.payload["summary"] == summary
+    # Pinning is normalized before it is stored, not passed through raw.
+    assert event.payload["pinning"] == {"model_id": "atria-dawn", "policy_version": "42"}
+
+
+@pytest.mark.asyncio
+async def test_record_summary_refuses_an_oversized_payload(
+    server_ctx: tuple[Any, Any],
+) -> None:
+    """The cap is what keeps a summary a summary (issue #235)."""
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    server, ctx = server_ctx
+    await seed_run(server)
+    with pytest.raises(ToolError, match=r"is \d+ chars; cap is 4096"):
+        await call(
+            server,
+            "continuum_record_summary",
+            run_id="run_1",
+            note="draft notes " * 500,
+        )
+
+    # A refused summary writes nothing.
+    assert not [
+        e for e in ctx.storage.read_events("run_1") if e.type is EventType.REASONING_SUMMARY
+    ]
+
+
+@pytest.mark.asyncio
+async def test_record_summary_defaults_the_fields_the_caller_omits(
+    server_ctx: tuple[Any, Any],
+) -> None:
+    """Anything not supplied is an empty collection, and no pinning means none."""
+    server, ctx = server_ctx
+    await seed_run(server)
+    payload = await call(server, "continuum_record_summary", run_id="run_1", note="first word")
+
+    assert payload["recorded"] is True
+    assert payload["run_id"] == "run_1"
+    (event,) = [
+        e for e in ctx.storage.read_events("run_1") if e.type is EventType.REASONING_SUMMARY
+    ]
+    assert event.payload["summary"] == {
+        "plan_stack": [],
+        "decisions": [],
+        "open_questions": [],
+        "working_set": [],
+        "note": "first word",
+    }
+    # No pinning supplied means no pinning stored.
+    assert "pinning" not in event.payload
+
+
+@pytest.mark.asyncio
+async def test_record_summary_reports_an_honest_byte_count(
+    server_ctx: tuple[Any, Any],
+) -> None:
+    """``bytes`` is the serialized size the cap was measured against."""
+    server, _ = server_ctx
+    await seed_run(server)
+    payload = await call(
+        server,
+        "continuum_record_summary",
+        run_id="run_1",
+        plan_stack=["one"],
+        open_questions=["two"],
+    )
+    expected = {
+        "plan_stack": ["one"],
+        "decisions": [],
+        "open_questions": ["two"],
+        "working_set": [],
+        "note": "",
+    }
+    assert payload["bytes"] == len(json.dumps(expected, ensure_ascii=False))
 
 
 @pytest.mark.asyncio
@@ -675,6 +802,157 @@ async def test_validate_flags_a_changed_dependency(server_ctx: tuple[Any, Any]) 
         e["component"] == "external_dependency" and e["status"] == "conflicted"
         for e in payload["components"]
     )
+
+
+# --- human confirmation over the protocol (issue #201, #394) --------------- #
+#
+# The refusal above is one half of the confirmation gate. The other half is
+# that the gate can be opened deliberately, and that the confirmation it then
+# records names exactly the components the operator asked to confirm.
+
+CONFIRM_SECRET = "operator-confirm-secret"
+
+
+@contextlib.contextmanager
+def _confirming_server() -> Iterator[tuple[Any, Any]]:
+    """A server whose caller may mutate *and* confirm, via the dedicated secret.
+
+    ``continuum_confirm`` fails closed when unconfigured (issue #201); these
+    tests exercise the opened gate, so the context carries its own policy
+    rather than reusing the refusing ``server_ctx`` fixture.
+    """
+    server, ctx = build_server(
+        storage=SQLiteStorage(":memory:"),
+        policy=AuthorizationPolicy([TEST_CLIENT]),
+        confirm_auth=ConfirmPolicy(CONFIRM_SECRET),
+    )
+    try:
+        yield server, ctx
+    finally:
+        ctx.close()
+
+
+async def _confirm(server: Any, **arguments: Any) -> dict[str, Any]:
+    """Call ``continuum_confirm`` presenting the confirmation secret."""
+    result = await server.call_tool(
+        "continuum_confirm", arguments, context=_ctx(TEST_CLIENT, CONFIRM_SECRET)
+    )
+    assert result.content, "continuum_confirm returned no content"
+    return json.loads(result.content[0].text)
+
+
+def _confirmed_components(ctx: Any, run_id: str = "run_1") -> list[str]:
+    """The components of the one REVIEW_CONFIRMED event on the run, so far."""
+    events = [e for e in ctx.storage.read_events(run_id) if e.type is EventType.REVIEW_CONFIRMED]
+    assert len(events) == 1, f"expected one REVIEW_CONFIRMED event, got {len(events)}"
+    assert events[0].source is Origin.HUMAN
+    return list(events[0].payload["components"])
+
+
+@pytest.mark.asyncio
+async def test_confirming_without_the_secret_still_refuses(server_ctx: tuple[Any, Any]) -> None:
+    """The dedicated secret is required even on an otherwise-mutating session."""
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    server, _ = server_ctx
+    with pytest.raises(ToolError, match="CONTINUUM_MCP_CONFIRM_TOKEN"):
+        await server.call_tool(
+            "continuum_confirm",
+            {"run_id": "run_1"},
+            context=_ctx(TEST_CLIENT, "the-wrong-secret"),
+        )
+
+
+@pytest.mark.asyncio
+async def test_confirming_records_both_components_by_default() -> None:
+    """``scope=None`` confirms the whole self-report, both components."""
+    with _confirming_server() as (server, ctx):
+        await seed_run(server)
+        payload = await _confirm(server, run_id="run_1")
+
+        assert payload["run_id"] == "run_1"
+        assert "mode" in payload and "safe" in payload
+        assert _confirmed_components(ctx) == ["goal", "progress"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scope", "components"),
+    [
+        pytest.param("goal", ["goal"], id="single-string"),
+        pytest.param(["progress"], ["progress"], id="list"),
+        pytest.param(("progress",), ["progress"], id="tuple"),
+        pytest.param(["Goal", " PROGRESS "], ["goal", "progress"], id="normalized"),
+        pytest.param("", ["goal", "progress"], id="empty-string-is-full"),
+        pytest.param([], ["goal", "progress"], id="empty-iterable-is-full"),
+    ],
+)
+async def test_confirming_normalizes_the_scope(scope: Any, components: list[str]) -> None:
+    """A partial scope confirms only that part; emptiness means both (#394)."""
+    with _confirming_server() as (server, ctx):
+        await seed_run(server)
+        await _confirm(server, run_id="run_1", scope=scope)
+        assert _confirmed_components(ctx) == components
+
+
+@pytest.mark.asyncio
+async def test_confirming_rejects_an_unknown_scope_component() -> None:
+    """A scope naming anything but goal/progress refuses rather than ignoring."""
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    with _confirming_server() as (server, ctx):
+        await seed_run(server)
+        with pytest.raises(ToolError, match=r"scope must be one of \['goal', 'progress'\]"):
+            await _confirm(server, run_id="run_1", scope=["goal", "invalid"])
+
+        # Nothing was recorded for a refused confirmation.
+        assert not [
+            e for e in ctx.storage.read_events("run_1") if e.type is EventType.REVIEW_CONFIRMED
+        ]
+
+
+@pytest.mark.asyncio
+async def test_confirming_returns_the_resume_verdict() -> None:
+    """Confirmation answers with the verdict a resume would now give."""
+    with _confirming_server() as (server, _):
+        await seed_run(server)
+        payload = await _confirm(server, run_id="run_1")
+
+        assert payload["mode"] == RecoveryMode.RESUME.value
+        assert payload["safe"] is True
+        assert payload["run_id"] == "run_1"
+
+
+# --- the confirmation credential must stay its own (issue #201) ------------ #
+
+
+def test_a_reused_session_secret_fails_at_startup() -> None:
+    """One secret for mutating and confirming protections empty."""
+    with pytest.raises(ValueError, match="must be distinct from every mutating credential"):
+        _reject_reused_confirmation_secret(
+            AuthPolicy("shared-secret"), ConfirmPolicy("shared-secret")
+        )
+
+
+def test_a_reused_client_token_fails_at_startup() -> None:
+    """A per-client mutating credential equal to the confirm token counts too."""
+    with pytest.raises(ValueError, match="pytest-client"):
+        _reject_reused_confirmation_secret(
+            AuthPolicy(None, tokens={TEST_CLIENT: "shared-secret"}),
+            ConfirmPolicy("shared-secret"),
+        )
+
+
+def test_distinct_credentials_start_cleanly() -> None:
+    """Distinct secrets protect each other; startup reports nothing."""
+    _reject_reused_confirmation_secret(
+        AuthPolicy("mutating-secret"), ConfirmPolicy("confirm-secret")
+    )
+
+
+def test_an_unconfigured_confirm_gate_skips_the_credential_check() -> None:
+    """Nothing to collide with while confirmation stays disabled."""
+    _reject_reused_confirmation_secret(AuthPolicy("shared-secret"), ConfirmPolicy())
 
 
 # --- environment declared through the protocol ----------------------------- #
@@ -1695,6 +1973,176 @@ async def test_an_unmatched_identifier_says_which_spaces_were_tried(
             {"run_id": "run_1", "action_key": "not-an-identifier", "occurred": False},
             context=_ctx(TEST_CLIENT),
         )
+
+
+# --- closing a run from the agent that finished it --------------------------- #
+
+
+@pytest.mark.asyncio
+async def test_complete_run_closes_the_run_and_stops_it_being_active(
+    server_ctx: tuple[Any, Any],
+) -> None:
+    """RUN_COMPLETED from an agent never flipped the run row (finding).
+
+    ``append_event`` left the row on "started", so a finished agent-driven run
+    stayed ``get_active_run``'s answer and every fresh session's briefing kept
+    advertising it as interrupted and pending - the exact session-hijack
+    ``continuum complete`` exists to prevent. Appending the event now flips the
+    row in the same write, so the tool that only appends closes the run.
+    """
+    server, ctx = server_ctx
+    await seed_run(server, completed=100)
+    assert ctx.storage.get_active_run() is not None
+
+    payload = await call(server, "continuum_complete_run", run_id="run_1")
+
+    assert payload["status"] == "completed"
+    assert ctx.storage.get_run("run_1").status is RunStatus.COMPLETED
+    assert ctx.storage.get_active_run() is None
+
+
+@pytest.mark.asyncio
+async def test_complete_run_is_agent_sourced_and_does_not_confirm(
+    server_ctx: tuple[Any, Any],
+) -> None:
+    """Closing a run is not the same as vouching for it (issue #201).
+
+    The agent may say its work is *done*; it must not clear its own
+    self-certification gates. So the completion lands as ``EXTERNAL_AGENT`` with
+    no REVIEW_CONFIRMED beside it - a human running ``continuum confirm`` is
+    still required before the run is trusted.
+    """
+    server, ctx = server_ctx
+    await seed_run(server, completed=100)
+
+    await call(server, "continuum_complete_run", run_id="run_1")
+
+    types = [e.type for e in ctx.storage.read_events("run_1")]
+    assert EventType.RUN_COMPLETED in types
+    assert EventType.REVIEW_CONFIRMED not in types
+    completed = next(
+        e for e in ctx.storage.read_events("run_1") if e.type is EventType.RUN_COMPLETED
+    )
+    assert completed.source is Origin.EXTERNAL_AGENT
+
+
+@pytest.mark.asyncio
+async def test_complete_run_carries_an_optional_summary(server_ctx: tuple[Any, Any]) -> None:
+    server, ctx = server_ctx
+    await seed_run(server, completed=100)
+
+    await call(
+        server,
+        "continuum_complete_run",
+        run_id="run_1",
+        summary="All 100 documents analyzed.",
+    )
+
+    event = next(e for e in ctx.storage.read_events("run_1") if e.type is EventType.RUN_COMPLETED)
+    assert event.payload["summary"] == "All 100 documents analyzed."
+    assert event.payload["closed_by"] == "agent"
+
+
+@pytest.mark.asyncio
+async def test_complete_run_on_a_finished_run_does_not_re_close(
+    server_ctx: tuple[Any, Any],
+) -> None:
+    """A double-click or a retried call must record one completion, not a chain."""
+    server, ctx = server_ctx
+    await seed_run(server, completed=100)
+
+    await call(server, "continuum_complete_run", run_id="run_1")
+    payload = await call(server, "continuum_complete_run", run_id="run_1")
+
+    assert payload["already_completed"] is True
+    completions = [e for e in ctx.storage.read_events("run_1") if e.type is EventType.RUN_COMPLETED]
+    assert len(completions) == 1
+
+
+@pytest.mark.asyncio
+async def test_complete_run_losing_a_concurrent_close_does_not_double_close(
+    server_ctx: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two authorized closes must record one completion, even interleaved.
+
+    The status check and the append are not one transaction, so a second server
+    can read the same unfinished run before the first commits. The append's
+    ``expected_sequence`` closes that window: the losing writer finds the chain
+    already advanced, re-reads the row, and reports the other writer's close
+    instead of recording a completion of its own.
+    """
+    server, ctx = server_ctx
+    await seed_run(server, completed=100)
+
+    real_append = ctx.storage.append_event
+
+    def racing_append(run_id: str, type: EventType, payload: Any = None, **kwargs: Any) -> Any:
+        if type is EventType.RUN_COMPLETED:
+            # The race winner: a concurrent server closed this run first.
+            real_append(run_id, EventType.RUN_COMPLETED, payload, source=Origin.EXTERNAL_AGENT)
+            raise ConcurrentWriteError("run is at sequence 1, caller expected 0")
+        return real_append(run_id, type, payload, **kwargs)
+
+    monkeypatch.setattr(ctx.storage, "append_event", racing_append)
+
+    payload = await call(server, "continuum_complete_run", run_id="run_1")
+
+    assert payload["already_completed"] is True
+    assert payload["status"] == "completed"
+    assert ctx.storage.get_run("run_1").status is RunStatus.COMPLETED
+    completions = [e for e in ctx.storage.read_events("run_1") if e.type is EventType.RUN_COMPLETED]
+    assert len(completions) == 1
+
+
+@pytest.mark.asyncio
+async def test_complete_run_retries_past_an_unrelated_concurrent_write(
+    server_ctx: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A concurrent writer that is not a closer must not cost the agent its close."""
+    server, ctx = server_ctx
+    await seed_run(server, completed=100)
+
+    real_append = ctx.storage.append_event
+    clashed = {"count": 0}
+
+    def clashing_append(run_id: str, type: EventType, payload: Any = None, **kwargs: Any) -> Any:
+        if type is EventType.RUN_COMPLETED and clashed["count"] == 0:
+            clashed["count"] += 1
+            real_append(
+                run_id,
+                EventType.EVIDENCE_ADDED,
+                {"note": "concurrent writer"},
+                source=Origin.EXTERNAL_AGENT,
+            )
+            raise ConcurrentWriteError("run is at sequence 1, caller expected 0")
+        return real_append(run_id, type, payload, **kwargs)
+
+    monkeypatch.setattr(ctx.storage, "append_event", clashing_append)
+
+    payload = await call(server, "continuum_complete_run", run_id="run_1")
+
+    assert payload["status"] == "completed"
+    assert payload.get("already_completed") is not True
+    completions = [e for e in ctx.storage.read_events("run_1") if e.type is EventType.RUN_COMPLETED]
+    assert len(completions) == 1
+    assert clashed["count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_complete_run_clears_the_resume_pointer(
+    server_ctx: tuple[Any, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A finished run must not keep surfacing as the interrupted run to resume."""
+    server, _ = server_ctx
+    await seed_run(server, completed=100)
+    monkeypatch.chdir(tmp_path)
+    pointer = tmp_path / ".continuum" / "resume.json"
+    pointer.parent.mkdir(parents=True, exist_ok=True)
+    pointer.write_text(json.dumps({"run_id": "run_1"}), encoding="utf-8")
+
+    await call(server, "continuum_complete_run", run_id="run_1")
+
+    assert not pointer.exists()
 
 
 # --- the model behind a run (issue #370) ------------------------------------ #

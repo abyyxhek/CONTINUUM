@@ -172,14 +172,67 @@ tools are gated by the allowlist (see Security).
 | `continuum_reconcile_action` | mutate | Resolve an uncertain side effect from outside evidence. |
 | `continuum_compensate_action` | mutate | Record a completed side effect was deliberately undone. |
 | `continuum_confirm` | mutate | Confirm a human-approved recovery step. |
+| `continuum_complete_run` | mutate | Close a run once the goal is met, so it stops surfacing as the active run. Agent-sourced: it lands `RUN_COMPLETED` without `REVIEW_CONFIRMED`, so a self-certification request stays open for a human to clear. |
 | `continuum_validate` | read | Check state against the current environment. |
 | `continuum_resume` | read | Assess and describe how the run may resume. Omit `run_id` to target the most recently active (interrupted) run. Returns the run's `goal` so a resumed session knows what to continue. |
 | `continuum_list_actions` | read | List recorded side effects and their outcomes. |
+| `continuum_assess_recovery` | read | Return full `RecoveryDecision` JSON including plan and human steps. |
+| `continuum_recovery_advisory` | read | Return combined health advisories (prefix trust, liveness, fatigue, trajectory). |
+| `continuum_fork` | mutate | Create an approved divergent child run (`RUN_FORKED`). |
+| `continuum_restore` | mutate | Restore a run to an anchor checkpoint or recovery anchor (`RUN_RESTORED`). |
+| `continuum_rewind` | mutate | Rewind semantic state and workspace files to a checkpoint. |
+| `continuum_amend` | mutate | Apply a hash-chain-preserving event amendment to a run log. |
 
-Thirteen tools: three read-only, ten mutating.
+20 tools: five read-only, 15 mutating.
 
 Read-only responses `continuum_resume` and `continuum_validate` include a
 `constraint_pins` block: per-pin status (`present`, `absent`, `unverifiable`), grace deadline, and flagged set derived from reconstruction accounting (hash-tagged markers in the recovery context, issue #419). The CLI renders flagged pins prominently with TTY-aware colour while piped output stays byte-identical modulo colour codes. No gating changes live here; strict escalation remains in the accounting layer.
+
+### Escalation policy and deferred review (issue #296)
+
+Reviewer attention is budgeted by an operator policy file,
+`.continuum/escalation.json`, loaded once per server by
+`continuum.recovery.escalation.load_escalation_policy`:
+
+```json
+{"hourly_prompt_cap": 10,
+ "batch_window_seconds": 3600,
+ "blast_radius_threshold": 0.8,
+ "risk_weights": {"mem_delete": 0.9, "mem_write": 0.4, "default": 0.2}}
+```
+
+When the file is absent, a fail-safe default applies (cap 10 prompts/hour,
+one-hour batch window, immediate threshold 0.8). When it is present but
+unreadable or invalid, loading refuses rather than falling back to
+permissive numbers nobody authorised. `evaluate_action_risk` scores an
+action deterministically (0.0 to 1.0) from its recorded action type and
+`resource_class` argument against `risk_weights`, with unrecognised types
+falling back to the `default` weight; a score at or above
+`blast_radius_threshold` is immediate and skips batching.
+
+`continuum_confirm` honours the same policy. Called with an `action_type`
+(and no `scope` or `expected_model`, which belong to run-state confirmation),
+a below-threshold action is parked in the deferred review queue instead of
+demanding the confirmation secret: the response reports
+`status: "parked"`, `actionable: false`, and the `risk_score`, so callers
+learn the item is queued for a human rather than granted. Parking waives
+only the confirmation secret; the caller is still authenticated and
+allowlisted exactly like any other mutating call, because a parked item
+records a request a human still has to grant. Immediate (at-or-above
+threshold) actions take the existing confirmation-secret path. A caller
+cannot evade the threshold by naming an unweighted action type, because
+scoring uses the recorded action and arguments, with unknown types falling
+back to the policy default.
+
+The operator side is `continuum review <run_id>`: it renders the ranked
+pending queue, `--approve-low-risk` bulk-approves parked items below the
+policy threshold (immediate blockers are never bulk-approved), and
+`--approve`/`--revoke` act on individual items. Parking, batch approval,
+and fatigue signals are recorded as hash-chained events (`REVIEW_PARKED`,
+`REVIEW_BATCH_APPROVED`, `FATIGUE_SIGNAL_RECORDED`), and the fatigue
+advisory surfaces in `continuum health` and `continuum_recovery_advisory`.
+The full operator guide is in
+[docs/guides/escalation-policy.md](../guides/escalation-policy.md).
 
 ## Environment variables
 
@@ -242,14 +295,14 @@ above optional, so it is worth reaching for last.
 line (default `./continuum.db`).
 
 `CONTINUUM_MCP_SLIM`
-: Set to `1` to ship a read-only server. The tool table above lists thirteen
-  tools -- ten mutating, three read-only -- and slim removes the ten mutating
-  ones, leaving `continuum_resume`, `continuum_validate` and
-  `continuum_list_actions`.
-The variable is checked inside `build_server`, so every caller path that
-constructs a server honours it, not just the CLI entry point. It is off by
-default and is not a security boundary on its own: it shrinks what a caller can
-ask for, but the allowlist above is still what decides who may ask.
+: Set to `1` to ship a read-only server. The tool table above lists 20
+  tools -- 15 mutating, five read-only -- and slim keeps the core
+  read-only subset (`continuum_resume`, `continuum_validate` and
+  `continuum_list_actions`). The variable is checked inside `build_server`, so
+  every caller path that constructs a server honours it, not just the CLI
+  entry point. It is off by default and is not a security boundary on its own:
+  it shrinks what a caller can ask for, but the allowlist above is still what
+  decides who may ask.
 
 ## build_server
 

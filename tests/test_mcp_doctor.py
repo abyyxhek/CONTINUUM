@@ -193,8 +193,16 @@ def test_scripts_dir_follows_the_venv_not_the_symlink(monkeypatch: Any, tmp_path
     venv_python = venv_bin / "python"
     try:
         venv_python.symlink_to(sys.executable)
-    except OSError:
-        pytest.skip("symlinks not supported in this environment")
+    except OSError as exc:
+        # The premise of this test is a venv whose python is a symlink. Windows
+        # only lets an unprivileged process create one with Developer Mode on;
+        # without it the failure is the environment, so say so and skip rather
+        # than report a defect that is not there.
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip(
+                "creating a symlink needs Developer Mode or administrator rights on Windows"
+            )
+        raise
 
     monkeypatch.setattr(sys, "executable", str(venv_python))
     monkeypatch.setattr(
