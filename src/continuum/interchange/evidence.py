@@ -674,6 +674,11 @@ def verify_bundle(bundle: Any) -> bool:
         primitives = list(primitives)
     if len(primitives) != manifest.count:
         return False
+    # A nonempty stream must carry a head hash; a manifest that claims
+    # head_hash is None while the primitives list is nonempty has been
+    # rewritten or malformed, and must not verify (#2083).
+    if manifest.head_hash is None and primitives:
+        return False
     # Every primitive must belong to the run the manifest names; a bundle
     # whose manifest run_id is rewritten to another run's stream must not
     # verify (issue #2083).

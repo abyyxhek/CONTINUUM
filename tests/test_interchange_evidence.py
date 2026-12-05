@@ -863,6 +863,23 @@ def test_verify_bundle_rejects_a_head_only_mismatch() -> None:
     assert verify_bundle(bundle) is False
 
 
+def test_verify_bundle_rejects_a_nonempty_bundle_with_null_head() -> None:
+    """A manifest claiming no head while primitives are present is refused.
+
+    An empty run legitimately has count 0 and head_hash None, but a
+    nonempty stream with a null head has been rewritten or malformed.
+    """
+    store = _truncation_store()
+    try:
+        bundle = json.loads(json.dumps(export_bundle(store, "r1")))
+    finally:
+        store.close()
+
+    bundle["manifest"]["head_hash"] = None
+
+    assert verify_bundle(bundle) is False
+
+
 def test_verify_bundle_accepts_an_evidence_manifest_instance() -> None:
     """A model instance manifest is accepted, symmetric with verify_export."""
     store = _truncation_store()

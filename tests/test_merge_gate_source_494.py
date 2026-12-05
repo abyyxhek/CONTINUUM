@@ -536,7 +536,7 @@ def test_old_code_would_have_passed_incorrectly_new_blocks() -> None:
         storage.close()
 
 
-def _make_run(storage: SQLiteStorage, run_id: str, events: int = 0) -> None:
+def _make_merge_run(storage: SQLiteStorage, run_id: str, events: int = 0) -> None:
     """Create ``run_id`` with a RUN_STARTED and ``events`` extra progress rows."""
     storage.create_run(Run(run_id=run_id, goal="merge under test"))
     storage.append_event(run_id, EventType.RUN_STARTED, {"goal": "merge under test"})
@@ -556,7 +556,7 @@ def test_merge_refuses_an_empty_reason(reason: str) -> None:
     """A merge with no stated reason is refused before anything is appended."""
     storage = SQLiteStorage(":memory:")
     try:
-        _make_run(storage, "target")
+        _make_merge_run(storage, "target")
         with pytest.raises(ValueError, match="a merge needs a stated reason"):
             approve_merge(storage, "target", reason=reason)
         # The refusal happened before the write.
@@ -569,7 +569,7 @@ def test_merge_refuses_a_run_into_itself() -> None:
     """``source_run_id == run_id`` is refused regardless of a valid reason."""
     storage = SQLiteStorage(":memory:")
     try:
-        _make_run(storage, "only")
+        _make_merge_run(storage, "only")
         with pytest.raises(ValueError, match="cannot merge a run into itself"):
             approve_merge(storage, "only", reason="self", source_run_id="only")
     finally:
@@ -580,7 +580,7 @@ def test_merge_refuses_a_negative_anchor_sequence() -> None:
     """A negative target anchor names a sequence that cannot exist."""
     storage = SQLiteStorage(":memory:")
     try:
-        _make_run(storage, "target", events=2)
+        _make_merge_run(storage, "target", events=2)
         with pytest.raises(ValueError, match="anchor_sequence must be non-negative, got -1"):
             approve_merge(storage, "target", reason="backwards", anchor_sequence=-1)
     finally:
@@ -591,7 +591,7 @@ def test_merge_refuses_a_target_anchor_beyond_the_head() -> None:
     """An anchor past the target's head is outside the history being edited."""
     storage = SQLiteStorage(":memory:")
     try:
-        _make_run(storage, "target")
+        _make_merge_run(storage, "target")
         with pytest.raises(ValueError, match="beyond run 'target' head"):
             approve_merge(storage, "target", reason="ahead", anchor_sequence=9999)
     finally:
@@ -602,8 +602,8 @@ def test_merge_refuses_a_negative_source_anchor_sequence() -> None:
     """The source anchor is bounds-checked like the target anchor."""
     storage = SQLiteStorage(":memory:")
     try:
-        _make_run(storage, "target")
-        _make_run(storage, "source", events=1)
+        _make_merge_run(storage, "target")
+        _make_merge_run(storage, "source", events=1)
         with pytest.raises(ValueError, match="source_anchor_sequence must be non-negative, got -1"):
             approve_merge(
                 storage,
@@ -620,8 +620,8 @@ def test_merge_refuses_a_source_anchor_beyond_the_source_head() -> None:
     """A source anchor past the source's head is not part of its history."""
     storage = SQLiteStorage(":memory:")
     try:
-        _make_run(storage, "target")
-        _make_run(storage, "source")
+        _make_merge_run(storage, "target")
+        _make_merge_run(storage, "source")
         with pytest.raises(ValueError, match="beyond run 'source' head"):
             approve_merge(
                 storage,
@@ -643,8 +643,8 @@ def test_explicit_source_anchor_sequence_is_recorded_on_the_merge_event() -> Non
     """
     storage = SQLiteStorage(":memory:")
     try:
-        _make_run(storage, "target", events=2)
-        _make_run(storage, "source", events=2)
+        _make_merge_run(storage, "target", events=2)
+        _make_merge_run(storage, "source", events=2)
         assert storage.last_sequence("source") == 3
 
         approve_merge(
@@ -670,7 +670,7 @@ def test_merge_without_a_source_records_the_target_anchor() -> None:
     """The target-only path still writes anchor, head and reason."""
     storage = SQLiteStorage(":memory:")
     try:
-        _make_run(storage, "target", events=2)
+        _make_merge_run(storage, "target", events=2)
 
         approve_merge(storage, "target", reason="local repair", anchor_sequence=1)
 
