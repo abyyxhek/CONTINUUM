@@ -10,8 +10,20 @@ The exporter maps a run's durable evidence to four neutral primitives:
 Each primitive is content-addressed (stable_hash of its content), carries
 sequence, origin/provenance, and the signature inputs needed to re-verify
 against the hash-chained log. The export is pure read, zero new
-dependencies, and the receiver can detect truncation or tampering by
-re-computing the chain exactly as ``verify()`` does.
+dependencies, and the receiver can detect tampering by re-computing the
+chain exactly as ``verify()`` does.
+
+Truncation is a different guarantee and needs something the stream cannot
+hold about itself: dropping trailing primitives leaves the remaining
+sequence numbers contiguous and every ``prev_hash`` link valid, so a
+receiver reading only the primitives cannot tell a short stream from a
+complete one (#2083). :func:`export_manifest` publishes the stream's
+``count`` and ``head_hash``, :func:`export_bundle` ships that manifest
+alongside the primitives in one document, and :func:`verify_bundle` refuses
+a stream that is missing its tail. The manifest is authoritative only when
+the receiver holds it out of band of the primitives it is checking, which
+is what the bundle gives it; an attacker who can rewrite the whole document
+can rewrite both halves, the same limit the unkeyed chain already has.
 
 Design constraints
 ------------------
@@ -38,12 +50,16 @@ from continuum.storage.base import Storage
 
 __all__ = [
     "EvidencePrimitive",
+    "EvidenceManifest",
     "Transition",
     "Observation",
     "Relation",
     "Checkpoint",
     "export_evidence",
+    "export_manifest",
+    "export_bundle",
     "verify_export",
+    "verify_bundle",
 ]
 
 # ---------------------------------------------------------------------------
@@ -576,3 +592,80 @@ def verify_export(
 
         prev = p.get("content_hash")
     return True
+
+
+class EvidenceManifest(BaseModel):
+    """Head and extent of one exported stream (issue #2083).
+
+    The primitives cannot establish their own completeness: a stream with its
+    tail dropped keeps contiguous sequences and valid ``prev_hash`` links. The
+    manifest is the separate statement of how long the stream should be and
+    which hash it should end on, so a receiver can refuse a short one.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    run_id: str
+    count: int
+    head_hash: str | None
+
+
+def export_manifest(storage: Storage, run_id: str) -> EvidenceManifest:
+    """Return the manifest for ``run_id``'s current export.
+
+    Reading the export twice would race with a writer, so this reads the
+    primitives once and reports what it saw.
+    """
+    primitives = export_evidence(storage, run_id)
+    return EvidenceManifest(
+        run_id=run_id,
+        count=len(primitives),
+        head_hash=primitives[-1].content_hash if primitives else None,
+    )
+
+
+def export_bundle(storage: Storage, run_id: str) -> dict[str, Any]:
+    """Export ``run_id``'s evidence and its manifest as one JSON-ready document.
+
+    The shape is ``{"manifest": {...}, "primitives": [...]}``. A receiver that
+    keeps the two halves together can detect a dropped tail, which
+    :func:`verify_export` alone cannot do.
+    """
+    primitives = export_evidence(storage, run_id)
+    manifest = EvidenceManifest(
+        run_id=run_id,
+        count=len(primitives),
+        head_hash=primitives[-1].content_hash if primitives else None,
+    )
+    return {
+        "manifest": manifest.model_dump(mode="json"),
+        "primitives": [p.model_dump(mode="json") for p in primitives],
+    }
+
+
+def verify_bundle(bundle: Mapping[str, Any]) -> bool:
+    """Verify an :func:`export_bundle` document, including its completeness.
+
+    Returns False when the manifest is absent or malformed, when the
+    primitives fail :func:`verify_export`, or when their count and head do not
+    match what the manifest publishes (the truncated-tail case).
+    """
+    if not isinstance(bundle, Mapping):
+        return False
+    raw_manifest = bundle.get("manifest")
+    primitives = bundle.get("primitives")
+    if not isinstance(raw_manifest, Mapping) or not isinstance(primitives, Sequence):
+        return False
+    try:
+        manifest = EvidenceManifest.model_validate(dict(raw_manifest))
+    except Exception:
+        return False
+    if not isinstance(primitives, list):
+        primitives = list(primitives)
+    if len(primitives) != manifest.count:
+        return False
+    return verify_export(
+        primitives,
+        expected_count=manifest.count,
+        expected_head=manifest.head_hash,
+    )
