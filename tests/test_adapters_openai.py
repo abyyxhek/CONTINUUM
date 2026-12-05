@@ -86,7 +86,9 @@ class TestOpenAIImport:
         import sys
 
         import continuum.adapters.openai as oa
+        from continuum.adapters.registry import get_adapter
 
+        original_class = oa.OpenAIAgentAdapter
         real_import = builtins.__import__
 
         def fake_import(name: str, *args: Any, **kwargs: Any) -> Any:
@@ -111,6 +113,9 @@ class TestOpenAIImport:
             monkeypatch.undo()
             sys.modules.update(saved_modules)
             _restore_module_state(oa, saved_state)
+
+        assert oa.OpenAIAgentAdapter is original_class
+        assert get_adapter("openai") is original_class
 
 
 class TestEnsureOpenAIAgents:
@@ -1107,7 +1112,9 @@ class TestContinuumRunHooksLifecycle:
         import sys
 
         import continuum.adapters.openai as openai_mod
+        from continuum.adapters.registry import get_adapter
 
+        original_class = openai_mod.OpenAIAgentAdapter
         orig_import = builtins.__import__
 
         def _block_agents(name: str, *args: Any, **kwargs: Any) -> Any:
@@ -1132,3 +1139,6 @@ class TestContinuumRunHooksLifecycle:
             monkeypatch.undo()
             sys.modules.update(saved_agents)
             _restore_module_state(openai_mod, saved_state)
+
+        assert openai_mod.OpenAIAgentAdapter is original_class
+        assert get_adapter("openai") is original_class
