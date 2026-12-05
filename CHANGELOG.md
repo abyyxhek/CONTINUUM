@@ -432,6 +432,16 @@ Test counts: ~5100 collected on a minimal env.
   are configured.
 ### Fixed
 
+- **The glossary's admissibility pointer names the line the engine actually
+  calls `check_admissibility` on.**
+  `docs/GLOSSARY.md` cited `src/continuum/recovery/engine.py:503` for the
+  engine's admissibility refusal, but the call sits at line 459 and 503 is an
+  unrelated blank line before the budget block, so
+  `tests/test_docs_glossary.py::test_pointer_names_its_symbol` reported it as 44
+  lines from the symbol. The pointer now reads 459, and the guard's `EXPECTED`
+  table moves with it, since `test_pointer_table_is_complete` compares the
+  glossary's pointer set against that table exactly and would otherwise fail on
+  a stale key. Docs and test data only, no runtime change.
 - **The StateExtractor seam can carry the trust watermark its base folded
   with (#2039).** `#1933` seeded the watermark for the two shipped resume
   paths, but the exported extraction seam laundered the same way with no way
