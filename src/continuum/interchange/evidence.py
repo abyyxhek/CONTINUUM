@@ -20,10 +20,12 @@ receiver reading only the primitives cannot tell a short stream from a
 complete one (#2083). :func:`export_manifest` publishes the stream's
 ``count`` and ``head_hash``, :func:`export_bundle` ships that manifest
 alongside the primitives in one document, and :func:`verify_bundle` refuses
-a stream that is missing its tail. The manifest is authoritative only when
-the receiver holds it out of band of the primitives it is checking, which
-is what the bundle gives it; an attacker who can rewrite the whole document
-can rewrite both halves, the same limit the unkeyed chain already has.
+a stream that is missing its tail. The manifest detects a dropped tail when
+a receiver holds it apart from the primitives it checks, or receives it
+unmodified; because :func:`export_bundle` ships both halves in one document,
+an actor who can rewrite the whole document can rewrite both halves and a
+truncated stream then verifies. That is the same limit the unkeyed chain
+already has.
 
 Design constraints
 ------------------
@@ -627,9 +629,11 @@ def export_manifest(storage: Storage, run_id: str) -> EvidenceManifest:
 def export_bundle(storage: Storage, run_id: str) -> dict[str, Any]:
     """Export ``run_id``'s evidence and its manifest as one JSON-ready document.
 
-    The shape is ``{"manifest": {...}, "primitives": [...]}``. A receiver that
-    keeps the two halves together can detect a dropped tail, which
-    :func:`verify_export` alone cannot do.
+    The shape is ``{"manifest": {...}, "primitives": [...]}``. The manifest
+    detects a dropped tail when it is retained or received separately from the
+    primitives, or at least left unmodified; because this bundle ships both
+    halves in one document, an actor who can rewrite the whole document can
+    rewrite both halves, the same limit the unkeyed chain already has.
     """
     primitives = export_evidence(storage, run_id)
     manifest = EvidenceManifest(
@@ -643,27 +647,45 @@ def export_bundle(storage: Storage, run_id: str) -> dict[str, Any]:
     }
 
 
-def verify_bundle(bundle: Mapping[str, Any]) -> bool:
+def verify_bundle(bundle: Any) -> bool:
     """Verify an :func:`export_bundle` document, including its completeness.
 
     Returns False when the manifest is absent or malformed, when the
-    primitives fail :func:`verify_export`, or when their count and head do not
-    match what the manifest publishes (the truncated-tail case).
+    primitives fail :func:`verify_export`, or when their count, head or run
+    identity do not match what the manifest publishes (the truncated-tail
+    case).
     """
     if not isinstance(bundle, Mapping):
         return False
     raw_manifest = bundle.get("manifest")
-    primitives = bundle.get("primitives")
-    if not isinstance(raw_manifest, Mapping) or not isinstance(primitives, Sequence):
+    if isinstance(raw_manifest, EvidenceManifest):
+        manifest = raw_manifest
+    elif isinstance(raw_manifest, Mapping):
+        try:
+            manifest = EvidenceManifest.model_validate(dict(raw_manifest))
+        except Exception:
+            return False
+    else:
         return False
-    try:
-        manifest = EvidenceManifest.model_validate(dict(raw_manifest))
-    except Exception:
+    primitives = bundle.get("primitives")
+    if not isinstance(primitives, Sequence) or isinstance(primitives, (str, bytes)):
         return False
     if not isinstance(primitives, list):
         primitives = list(primitives)
     if len(primitives) != manifest.count:
         return False
+    # Every primitive must belong to the run the manifest names; a bundle
+    # whose manifest run_id is rewritten to another run's stream must not
+    # verify (issue #2083).
+    for primitive in primitives:
+        if isinstance(primitive, EvidencePrimitive):
+            run_id = primitive.run_id
+        elif isinstance(primitive, Mapping):
+            run_id = primitive.get("run_id")
+        else:
+            run_id = getattr(primitive, "run_id", None)
+        if run_id != manifest.run_id:
+            return False
     return verify_export(
         primitives,
         expected_count=manifest.count,

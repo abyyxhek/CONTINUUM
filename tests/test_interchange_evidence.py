@@ -837,6 +837,45 @@ def test_verify_bundle_rejects_a_manifest_that_disagrees_with_its_count() -> Non
     assert verify_bundle(bundle) is False
 
 
+def test_verify_bundle_rejects_a_rewritten_manifest_run_id() -> None:
+    """A manifest whose run_id is rewritten to another run must not verify."""
+    store = _truncation_store()
+    try:
+        bundle = json.loads(json.dumps(export_bundle(store, "r1")))
+    finally:
+        store.close()
+
+    bundle["manifest"]["run_id"] = "different-run"
+
+    assert verify_bundle(bundle) is False
+
+
+def test_verify_bundle_rejects_a_head_only_mismatch() -> None:
+    """A count that matches but a head that does not is refused."""
+    store = _truncation_store()
+    try:
+        bundle = json.loads(json.dumps(export_bundle(store, "r1")))
+    finally:
+        store.close()
+
+    bundle["manifest"]["head_hash"] = "0" * 64
+
+    assert verify_bundle(bundle) is False
+
+
+def test_verify_bundle_accepts_an_evidence_manifest_instance() -> None:
+    """A model instance manifest is accepted, symmetric with verify_export."""
+    store = _truncation_store()
+    try:
+        bundle = export_bundle(store, "r1")
+    finally:
+        store.close()
+
+    # Rebuild with the manifest as a model instance rather than a mapping.
+    bundle["manifest"] = EvidenceManifest.model_validate(bundle["manifest"])
+    assert verify_bundle(bundle) is True
+
+
 def test_an_empty_run_exports_an_empty_manifest() -> None:
     """A run with no events has count 0 and no head, and still verifies."""
     store = SQLiteStorage(":memory:")

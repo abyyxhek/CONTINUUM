@@ -6,7 +6,7 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-Test counts: ~5100 collected on a minimal env.
+Test counts: ~5450 collected on a minimal env.
 
 ### Added
 - **An evidence export manifest, so a truncated stream is detectable (#2083).**
@@ -17,12 +17,86 @@ Test counts: ~5100 collected on a minimal env.
   stream's `run_id`, `count` and `head_hash`; `export_bundle` ships that
   manifest alongside the primitives in one JSON document; and `verify_bundle`
   refuses a stream whose length or head disagrees with its manifest. The
-  manifest is authoritative only when a receiver holds it apart from the
-  primitives it checks, which is the same limit the unkeyed chain already has.
+  manifest detects a dropped tail when a receiver holds it apart from the
+  primitives it checks, or receives it unmodified; because export_bundle
+  ships both halves in one document, an actor who can rewrite the whole
+  document can rewrite both halves and a truncated stream then verifies,
+  the same limit the unkeyed chain already has.
   `tests/test_interchange_evidence.py` pins the gap `verify_export` alone
   leaves, then pins that a dropped tail, a rewritten readable field, a missing
   manifest and a disagreeing count are all refused. No existing behaviour
   changed: `export_evidence` and `verify_export` are untouched.
+- **Green-main CI fixes: adapter identity, glossary pointer, MCP tool counts.**
+  `test_get_adapter_resolves_all_builtin_classes` now imports the OpenAI adapter
+  inside the test (the no-SDK reload tests replace its class objects in
+  `sys.modules`). Glossary pointer for `check_admissibility` corrected to
+  `engine.py:459` in both `docs/GLOSSARY.md` and the test expectation table.
+  Stale "14 tools" claims corrected to the served 20 (5 read-only, 15 mutating)
+  in `docs/diagrams/architecture.md`, `docs/architecture.html`, and
+  `docs/index.html`. Two Python 3.14 expectation updates: `Optional[str]`
+  rendering and the TypeError wording.
+- **Coverage for PLAN_UPSERT refusals, trajectory-report dedupe, and pin guards
+  (#2120).**
+  `tests/test_projection.py` asserts each of `plan_upsert`'s seven malformed-unit
+  `ProjectionError` messages exactly, the status mapping and `depends_on`
+  pass-through for a well-formed upsert, both `trajectory_report` dedupe arms
+  plus window-end sorting, `project_incremental`'s unknown-mode `ValueError`,
+  and `_condense`'s empty-reason fallback. `tests/test_projection_pins.py`
+  covers `_pin_marker_for_id`, the exact `grace_deadline` computation and its
+  overflow fallback to `None`, and pins the current naive-`pinned_at` raise.
+  Tests only, no runtime change.
+- **Provenance DOT paging and caused_by on evidence and finding payloads (#597).**
+  `continuum provenance --dot --limit N --offset M` now pages DOT output the same
+  display-only way as the text listing (edges appear only when both endpoints are
+  on the page; invalid bounds are refused like the text path), and `to_dot` gained
+  matching keyword-only `limit`/`offset` parameters with unchanged default output.
+  `EVIDENCE_ADDED` and `FINDING_ADDED` payloads now carry `caused_by` under the same
+  32-id, 1-128-char caps and unknown-id refusal as decisions and actions, via new
+  `EvidencePayload` and `FindingPayload` models and writer validation on every
+  storage backend. Covered by `tests/test_provenance_paging.py` and
+  `tests/test_provenance_caused_by.py`.
+- **MCP escalation policy and deferred review documentation (#296).**
+  `docs/api/mcp.md` gains an Escalation policy and deferred review section: the
+  `.continuum/escalation.json` schema and fail-safe defaults, deterministic risk
+  scoring, `continuum_confirm` parking behaviour for below-threshold actions
+  (authenticated and allowlisted, confirmation secret waived only because parking
+  grants nothing), and the `continuum review` operator surface with its
+  hash-chained fatigue telemetry events. Docs only; behaviour shipped in #1409 to #1411.
+- **Liveness watchdog concept documentation (#302).**
+  `references/concepts.md` gains a Liveness Watchdog section covering the cadence
+  contract schema, read-path evaluation with injected clocks, the
+  `LIVENESS_SILENCE_DETECTED` / `LIVENESS_RECOVERED` events, breach mapping to `WAIT`,
+  `continuum watch` with fail-open webhooks, and honest limitations. Docs only.
+- **Constraint pinning concept documentation (#301).**
+  `references/concepts.md` gains a Constraint Pinning section covering the operator-owned
+  registry and origin checks, `CONSTRAINT_PINNED` / `CONSTRAINT_PINS_VERIFIED` /
+  `CONSTRAINT_PIN_DROPPED` events, hard-pin escalation to `REQUIRES_REVIEW`, pin status in
+  recovery context, and an honest limitations paragraph. Docs only; behaviour was pinned
+  by the #1412 to #1414 sub-issues and their tests.
+- **Published token/storage cost table for the four durability strategies (#297).**
+  `benchmarks/run.py` now aggregates `run_four_strategies_benchmark` results (checkpoint
+  bytes written, bytes read at resume, revalidation calls, resume and replay token
+  estimates, duplicate side effects) into a markdown table that the nightly publish
+  regenerates inside the bench block of `references/bench.md` and the README.
+  `references/bench.md` gains the methodology, a committed total=100 snapshot, and a
+  crossover analysis measured at totals 50, 100, and 200. Tests pin the aggregation
+  and the cost relationships between strategies on identical scenarios.
+- **Versioned recovery-correctness scorecard envelope (#293).**
+  The fault-injection and horizon emitters now stamp `schema_version: 1` on the shared
+  report envelope (additive, documented in both emitter docstrings). `benchmarks/README.md`
+  gains the grader contract: scenario format, scorecard metric formulas, driver protocol,
+  out-of-band verification rule, and submission steps. The top-level README gains a
+  "Benchmark your framework" section pointing at it. Tests pin the versioned envelope
+  in both suites and that the two emitters agree on the version.
+- **Contributor funnel: weekly good-first-issue generation.**
+  `scripts/gen_good_first_issues.py` groups coverage gaps by function and drafts
+  tests-only good-first issues in the house format, deduped against open issue titles;
+  the weekly `contributor-funnel` workflow runs it in dry-run mode and uploads the
+  drafts for maintainer review. `docs/contributor-outreach.md` is the operating
+  playbook (supply, discovery, conversion loops). CONTRIBUTING gains claim expiry
+  (7 days) and a 48-hour first-feedback target; issue template and README link
+  GitHub Discussions. Tests pin grouping, dedupe, and draft contents.
+
 - **Coverage for the lease coordinator's naive timestamps, URL resolution, and
   SQLite close (#2137).**
   `tests/test_lease.py` pins `_to_epoch`'s naive-datetime-as-UTC fallback (so naive
@@ -458,6 +532,32 @@ Test counts: ~5100 collected on a minimal env.
   colours, edges, quote escaping), a diamond dependency visited once, a
   `caused_by` that names no node, and the deduplication in `downstream_of`.
   Tests only, no runtime change.
+- **`record-plan` no longer carries an unreachable plan-id branch (#2097).**
+  `cmd_record_plan` read a `plan_id` back out of a `--file` document only when
+  `--plan-id` was empty, but the function rejects an empty `--plan-id` a few
+  lines earlier, so the assignment could never run. Removing it leaves one
+  reader for the argument instead of two possible sources, and drops the last
+  uncovered line in the command. No behaviour change: a file that carries a
+  `plan_id` still records under the id given on the command line.
+- **Windows runs stop reporting environment gaps as test failures.**
+  Three Windows-only conditions were being read as defects. A suite run that
+  calls the interpreter by path never puts the venv's `Scripts` directory on
+  `PATH`, so `tests/test_agents_cli.py` and `tests/test_agents_doctor.py`
+  asserted that `continuum-mcp` was missing while it sat next to the
+  interpreter; both now resolve the script the way `mcp install` does, a
+  `shutil.which` lookup followed by the interpreter's sibling, which is already
+  the shape `tests/test_mcp_entrypoint.py` uses. A bare `continuum observe`
+  hook cannot resolve without an activated venv, so that one case skips with a
+  reason. `tests/test_mcp_doctor.py` skips the venv-symlink case when the OS
+  refuses to create a symlink (`WinError 1314` needs Developer Mode or an
+  administrator).   `tests/test_mcp_install.py` skips the spawned entry point only when a
+  relative `PYTHONPATH` resolves this tree from the repo root but not from the
+  child's cwd, which is the worktree case and still tests this tree's code. When
+  the install does not use this tree from the root either, it fails with that
+  diagnosis instead, so a misdirected or stale install cannot hide behind a
+  skip. `tests/test_mcp_recovery_tools.py` is also reformatted, which
+  `ruff format --check` had been failing on `main`.
+
 - **The StateExtractor seam can carry the trust watermark its base folded
   with (#2039).** `#1933` seeded the watermark for the two shipped resume
   paths, but the exported extraction seam laundered the same way with no way
