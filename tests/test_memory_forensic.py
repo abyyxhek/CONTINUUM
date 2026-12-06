@@ -437,7 +437,6 @@ def test_forensic_lookup_and_join_degraded_arms(
     """forensic_lookup and forensic_join_across_runs degrade gracefully on malformed entries."""
     from types import SimpleNamespace
 
-    from continuum.actions.idempotency import stable_hash
     from continuum.actions.ledger import ActionLedger, forensic_join_across_runs
     from continuum.events import EventType
     from continuum.models import Origin, Run
@@ -467,24 +466,9 @@ def test_forensic_lookup_and_join_degraded_arms(
             source=Origin.EXTERNAL_AGENT,
         )
 
-        # Monkeypatch stable_hash to raise TypeError on the unhashable observation payload.
-        # Both forensic loops import stable_hash locally from continuum.security.hashing
-        # at call time, so the patch must target that module.
-        orig_stable_hash = stable_hash
-        raised_for: list[object] = []
-
-        def _flaky_hash(obj: object) -> str:
-            if isinstance(obj, dict) and obj.get("observation") == "unhashable":
-                raised_for.append(obj)
-                raise TypeError("unhashable observation")
-            return orig_stable_hash(obj)
-
-        monkeypatch.setattr("continuum.security.hashing.stable_hash", _flaky_hash)
-
         hits = ledger.forensic_lookup("secret_needle_arg")
         assert len(hits) == 1
         assert hits[0]["observation_event"] is None
-        assert raised_for, "expected the patched hash to be attempted on the unhashable observation"
 
         # Cross-run join with one failing run
         ledger_fail = ActionLedger(store, "run_fail")
@@ -564,13 +548,6 @@ def test_forensic_scan_skips_unhashable_and_unreadable_rows(
     from continuum.models import Action, ActionStatus, Origin, Run
     from continuum.storage.sqlite import SQLiteStorage
 
-    valid_action = Action(
-        run_id="run_arms",
-        action_type="mem_write",
-        arguments={"note": "unrelated"},
-        status=ActionStatus.COMPLETED,
-    ).model_dump(mode="json")
-
     db_path = str(tmp_path / "forensic_arms.db")
     with SQLiteStorage(db_path) as store:
         store.create_run(Run(run_id="run_arms", goal="forensic arms"))
@@ -583,6 +560,20 @@ def test_forensic_scan_skips_unhashable_and_unreadable_rows(
             {"observation": "unhashable"},
             source=Origin.DETERMINISTIC,
         )
+
+        # Digest computed before patching, so a working hash would index this
+        # observation; the scan must skip it and leave the linked hits without
+        # an observation_event.
+        original_hash = hashing.stable_hash
+        unhashable_digest = original_hash({"observation": "unhashable"})
+
+        valid_action = Action(
+            run_id="run_arms",
+            action_type="mem_write",
+            arguments={"note": "unrelated"},
+            status=ActionStatus.COMPLETED,
+            origin_digest=unhashable_digest,
+        ).model_dump(mode="json")
 
         # 2. Only the raw stored key carries the needle, so the rendered_key
         #    check misses and the raw-key fallback has to find it.
@@ -609,7 +600,6 @@ def test_forensic_scan_skips_unhashable_and_unreadable_rows(
             source=Origin.EXTERNAL_AGENT,
         )
 
-        original_hash = hashing.stable_hash
         raised_for: list[dict[str, object]] = []
 
         def _flaky_hash(obj: object) -> str:
@@ -633,6 +623,10 @@ def test_forensic_scan_skips_unhashable_and_unreadable_rows(
         hits = ledger.forensic_lookup("needle")
         assert [hit["rendered_key"] for hit in hits] == ["hashed:abc", "needle_ok"]
         assert all(hit["observation_event"] is None for hit in hits)
+        assert any(
+            hit["origin_digest"] == unhashable_digest and hit["observation_event"] is None
+            for hit in hits
+        )
         assert len(raised_for) == 1
 
         join_hits = forensic_join_across_runs(store, "needle")
