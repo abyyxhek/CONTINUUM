@@ -526,3 +526,13 @@ def test_stat_mtime_is_utc_aware(tmp_path: Path) -> None:
     parsed_dt = datetime.fromisoformat(mtime_str)
     assert parsed_dt.tzinfo is not None
     assert parsed_dt == datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
+
+
+def test_same_timestamp_handles_iso_variants_invalid_and_non_strings() -> None:
+    from continuum.interchange.evidence import _same_timestamp
+
+    assert _same_timestamp("2026-12-07T10:00:00Z", "2026-12-07T10:00:00Z") is True
+    assert _same_timestamp("2026-12-07T10:00:00+00:00", "2026-12-07T10:00:00Z") is True
+    assert _same_timestamp("not-a-timestamp", "2026-12-07T10:00:00Z") is False
+    assert _same_timestamp(123, 456) is False
+    assert _same_timestamp(None, "2026-12-07T10:00:00Z") is False

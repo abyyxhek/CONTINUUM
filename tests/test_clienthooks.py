@@ -120,3 +120,17 @@ def test_file_facts_are_still_recorded_alongside_a_correlation_id(
     assert payload["path"] == str(written)
     assert payload["bytes"] == len(b"correlated build output" * 4)
     assert payload["sha256"] == hashlib.sha256(b"correlated build output" * 4).hexdigest()
+
+
+def test_is_managed_hook_rejects_non_string_and_unparsable_commands() -> None:
+    from continuum.clienthooks import _is_managed_hook
+
+    assert _is_managed_hook({}, "precompact") is False
+    assert _is_managed_hook({"command": 123}, "precompact") is False
+    assert _is_managed_hook({"command": 'continuum "unclosed'}, "precompact") is False
+    assert _is_managed_hook({"command": "other-tool precompact"}, "precompact") is False
+    assert _is_managed_hook({"command": "continuum observe precompact"}, "precompact") is True
+    assert (
+        _is_managed_hook({"command": "python -m continuum.cli observe precompact"}, "precompact")
+        is True
+    )
