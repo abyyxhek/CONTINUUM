@@ -6,14 +6,20 @@ splits into kind and target, a mapping with ``kind``/``target`` carries the
 full optional fields, and a mapping with an ``action`` string falls back to
 the same split. Anything else is refused with a ``ValueError`` naming the
 entry, and an unknown repair kind is refused by the enum itself.
+
+``_copy_environment_with_overrides`` (#2326) rebuilds a checkpoint
+environment from a base snapshot, updating only the revalidated
+dependencies: an explicit version wins, then the target environment's
+resource, then the base version; a dependency found nowhere is left out.
 """
 
 from __future__ import annotations
 
 import pytest
 
+from continuum.models import EnvironmentSnapshot, EnvResource
 from continuum.recovery.planner import RepairKind, RepairStep
-from continuum.recovery.simulate import _parse_step
+from continuum.recovery.simulate import _copy_environment_with_overrides, _parse_step
 
 
 def test_a_repair_step_passes_through_unchanged() -> None:
@@ -74,3 +80,82 @@ def test_a_mapping_with_neither_kind_nor_a_kind_target_action_is_refused() -> No
 def test_a_non_string_non_mapping_entry_is_refused() -> None:
     with pytest.raises(ValueError, match="invalid repair step entry"):
         _parse_step(42)
+
+
+def _env(*resources: EnvResource) -> EnvironmentSnapshot:
+    return EnvironmentSnapshot(run_id="run_1", resources={r.name: r for r in resources})
+
+
+def test_no_environment_at_all_returns_none() -> None:
+    assert _copy_environment_with_overrides("run_1", None, None, {"pandas"}, {}) is None
+
+
+def test_an_explicit_version_overrides_the_base() -> None:
+    base = _env(EnvResource(name="pandas", version="1.0"))
+    result = _copy_environment_with_overrides("run_1", base, None, {"pandas"}, {"pandas": "2.0"})
+    assert result is not None
+    assert result.resources["pandas"].version == "2.0"
+
+
+def test_a_non_string_version_is_stringified() -> None:
+    base = _env(EnvResource(name="pandas", version="1.0"))
+    result = _copy_environment_with_overrides("run_1", base, None, {"pandas"}, {"pandas": 3})
+    assert result is not None
+    assert result.resources["pandas"].version == "3"
+
+
+def test_an_explicit_version_beats_the_target_environment() -> None:
+    base = _env(EnvResource(name="pandas", version="1.0"))
+    target = _env(EnvResource(name="pandas", version="2.0"))
+    result = _copy_environment_with_overrides("run_1", base, target, {"pandas"}, {"pandas": "3.0"})
+    assert result is not None
+    assert result.resources["pandas"].version == "3.0"
+
+
+def test_a_missing_version_falls_back_to_the_target_environment() -> None:
+    base = _env(EnvResource(name="pandas", version="1.0"))
+    target = _env(EnvResource(name="pandas", kind="value", version="2.0", checksum="abc"))
+    result = _copy_environment_with_overrides("run_1", base, target, {"pandas"}, {})
+    assert result is not None
+    assert result.resources["pandas"] == target.resources["pandas"]
+
+
+def test_a_missing_version_keeps_the_base_version() -> None:
+    base = _env(EnvResource(name="pandas", kind="value", version="1.0", checksum="abc"))
+    result = _copy_environment_with_overrides("run_1", base, None, {"pandas"}, {})
+    assert result is not None
+    assert result.resources["pandas"] == EnvResource(name="pandas", version="1.0")
+
+
+def test_a_target_without_the_dep_still_keeps_the_base_version() -> None:
+    base = _env(EnvResource(name="pandas", version="1.0"))
+    target = _env(EnvResource(name="numpy", version="2.0"))
+    result = _copy_environment_with_overrides("run_1", base, target, {"pandas"}, {})
+    assert result is not None
+    assert result.resources["pandas"].version == "1.0"
+
+
+def test_a_dep_found_nowhere_is_left_out() -> None:
+    base = _env(EnvResource(name="pandas", version="1.0"))
+    target = _env(EnvResource(name="numpy", version="2.0"))
+    result = _copy_environment_with_overrides("run_1", base, target, {"scipy"}, {})
+    assert result is not None
+    assert result.run_id == "run_1"
+    assert "scipy" not in result.resources
+    assert "numpy" not in result.resources
+    assert result.resources["pandas"].version == "1.0"
+
+
+def test_an_empty_revalidation_set_copies_the_base_environment() -> None:
+    base = _env(EnvResource(name="pandas", version="1.0"))
+    result = _copy_environment_with_overrides("run_1", base, None, set(), {})
+    assert result is not None
+    assert result.run_id == "run_1"
+    assert result.resources["pandas"].version == "1.0"
+
+
+def test_a_missing_base_starts_from_the_target_environment() -> None:
+    target = _env(EnvResource(name="pandas", version="2.0"))
+    result = _copy_environment_with_overrides("run_1", None, target, {"pandas"}, {})
+    assert result is not None
+    assert result.resources["pandas"] == target.resources["pandas"]
