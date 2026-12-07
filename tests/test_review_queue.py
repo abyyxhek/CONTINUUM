@@ -485,3 +485,55 @@ def test_approve_low_risk_never_grants_a_racing_revocation(
         e for e in queue.storage.read_all_events("run_1") if e.type is EventType.APPROVAL_GRANTED
     ]
     assert granted == []
+
+
+def test_approve_low_risk_empty_queue_returns_nothing(queue: ReviewQueue) -> None:
+    """No pending items means no candidates, so the scan stops at once (#2265)."""
+
+    assert queue.approve_low_risk("run_1") == []
+    granted = [
+        e for e in queue.storage.read_all_events("run_1") if e.type is EventType.APPROVAL_GRANTED
+    ]
+    assert granted == []
+
+
+def test_approve_low_risk_risk_at_threshold_is_approved(queue: ReviewQueue) -> None:
+    """The threshold is inclusive: a risk score equal to it still approves (#2265)."""
+
+    item = queue.enqueue("run_1", "read_query")  # risk 0.1
+
+    assert queue.approve_low_risk("run_1", max_risk=0.09) == []
+    assert queue.get_item("run_1", item.review_id) is not None
+    assert queue.get_item("run_1", item.review_id).is_pending is True
+
+    approved = queue.approve_low_risk("run_1", max_risk=0.1)
+    assert [it.review_id for it in approved] == [item.review_id]
+    assert queue.list_pending("run_1") == []
+
+
+def test_approve_low_risk_retries_after_concurrent_write_conflict(
+    queue: ReviewQueue, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A racing write mid-batch must not lose the item: it retries and lands (#2265)."""
+
+    from continuum.storage import ConcurrentWriteError
+
+    item = queue.enqueue("run_1", "read_query")
+
+    original_append = queue.storage.append_event
+    calls = 0
+
+    def flaky_append(*args: object, **kwargs: object) -> object:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            # Advance the sequence behind the scenes, as a racing writer would.
+            original_append("run_1", EventType.TASK_UPDATED, {"progress": 1})
+            raise ConcurrentWriteError("simulated concurrency race")
+        return original_append(*args, **kwargs)
+
+    monkeypatch.setattr(queue.storage, "append_event", flaky_append)
+    approved = queue.approve_low_risk("run_1", reviewer="operator_race")
+    assert [it.review_id for it in approved] == [item.review_id]
+    assert calls == 2
+    assert queue.get_item("run_1", item.review_id).status == "approved"
