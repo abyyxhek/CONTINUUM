@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 
 from continuum.environment import CallableProvider, StaticProvider, capture
+from continuum.events import Event, EventType
 from continuum.models import (
     Approval,
     ApprovalStatus,
@@ -776,3 +777,142 @@ def test_plan_validation_well_formed_plan_has_no_conflicts() -> None:
         if e.component is Component.PLAN and e.status is StateStatus.CONFLICTED
     ]
     assert not plan_conflicts
+
+
+# --- compaction status (#2255) ------------------------------------------------ #
+
+
+def _compaction_event(
+    sequence: int,
+    retained: object,
+    compacted: object,
+    summary: str | None = None,
+) -> Event:
+    """A PRECOMPACT_HOOK event with the given counts, for compaction tests."""
+    payload: dict[str, object] = {
+        "retained_events": retained,
+        "compacted_events": compacted,
+    }
+    if summary is not None:
+        payload["summary"] = summary
+    return Event(
+        run_id="run_4821",
+        sequence=sequence,
+        type=EventType.PRECOMPACT_HOOK,
+        payload=payload,
+    )
+
+
+def test_compaction_with_unparseable_retained_count_changes_nothing() -> None:
+    """A compaction record that cannot say how much it kept changes nothing.
+
+    ``retained_events`` arrives as free-form hook output, so a non-numeric
+    value is a malformed record, not a crash: the count falls back to zero
+    and the state is left exactly as it was.
+    """
+    original = state(
+        evidence=[
+            Evidence(
+                evidence_id="ev-96",
+                provenance=Provenance(source_sequence=96),
+            )
+        ]
+    )
+    outcome = validate_state(
+        original,
+        checkpoint_environment=capture("run_4821", StaticProvider()),
+        current_environment=capture("run_4821", StaticProvider()),
+        events=[_compaction_event(100, "not-a-number", 3)],
+    )
+    assert outcome.state.evidence[0].status is StateStatus.VALID
+    assert not [
+        e
+        for e in outcome.report.statuses
+        if e.component is Component.EVIDENCE and e.status is StateStatus.PARTIAL
+    ]
+
+
+def test_compaction_with_unparseable_compacted_count_changes_nothing() -> None:
+    """Same guard on the other count: an unreadable ``compacted_events`` is ignored."""
+    original = state(
+        evidence=[
+            Evidence(
+                evidence_id="ev-96",
+                provenance=Provenance(source_sequence=96),
+            )
+        ]
+    )
+    outcome = validate_state(
+        original,
+        checkpoint_environment=capture("run_4821", StaticProvider()),
+        current_environment=capture("run_4821", StaticProvider()),
+        events=[_compaction_event(100, 2, "three")],
+    )
+    assert outcome.state.evidence[0].status is StateStatus.VALID
+    assert not [
+        e
+        for e in outcome.report.statuses
+        if e.component is Component.EVIDENCE and e.status is StateStatus.PARTIAL
+    ]
+
+
+def test_compaction_summary_is_named_in_the_partial_entry() -> None:
+    """The compaction summary travels into the entry that downgrades the evidence.
+
+    Evidence folded before the compaction (sequence 96, inside the compacted
+    window 95-98) drops to PARTIAL, and the entry says why in the hook's own
+    words so the operator can tell a summary from a guess.
+    """
+    original = state(
+        evidence=[
+            Evidence(
+                evidence_id="ev-96",
+                provenance=Provenance(source_sequence=96),
+            )
+        ]
+    )
+    outcome = validate_state(
+        original,
+        checkpoint_environment=capture("run_4821", StaticProvider()),
+        current_environment=capture("run_4821", StaticProvider()),
+        events=[_compaction_event(100, 2, 3, summary="folded the morning context")],
+    )
+    assert outcome.state.evidence[0].status is StateStatus.PARTIAL
+    partials = [
+        e
+        for e in outcome.report.statuses
+        if e.component is Component.EVIDENCE
+        and e.component_id == "ev-96"
+        and e.status is StateStatus.PARTIAL
+    ]
+    assert len(partials) == 1
+    assert "summary: folded the morning context" in partials[0].detail
+    assert "context compacted at sequence 100" in partials[0].detail
+
+
+def test_compaction_with_no_evidence_in_the_window_changes_nothing() -> None:
+    """Counts that parse but match no evidence leave the state untouched.
+
+    Sequence 99 was retained by the compaction (the window starts at 98),
+    so nothing is downgraded and the validator returns the state as it was.
+    """
+    original = state(
+        evidence=[
+            Evidence(
+                evidence_id="ev-99",
+                provenance=Provenance(source_sequence=99),
+            )
+        ]
+    )
+    outcome = validate_state(
+        original,
+        checkpoint_environment=capture("run_4821", StaticProvider()),
+        current_environment=capture("run_4821", StaticProvider()),
+        events=[_compaction_event(100, 2, 3)],
+    )
+    assert outcome.state.evidence[0].status is StateStatus.VALID
+    assert not [
+        e
+        for e in outcome.report.statuses
+        if e.component is Component.EVIDENCE and e.status is StateStatus.PARTIAL
+    ]
