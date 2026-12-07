@@ -8,6 +8,7 @@ from continuum.replay_similarity import (
     SimilarityConfig,
     SimilarityKind,
     _cosine,
+    _resolve_embedder,
     classify_call,
     jaccard,
     similarity,
@@ -510,3 +511,42 @@ def test_similarity_unknown_kind_falls_back_to_zero() -> None:
 
     unknown_cfg = SimpleNamespace(kind="unsupported")
     assert similarity({"a": "alpha"}, {"a": "alpha"}, unknown_cfg) == 0.0  # type: ignore[arg-type]
+
+
+# --- _resolve_embedder (issue #2266) ----------------------------------------- #
+
+
+def test_resolve_embedder_passes_a_callable_through() -> None:
+    """A callable entry is already resolved: it comes back untouched."""
+
+    def embed_text(text: str) -> list[float]:
+        return [float(len(text))]
+
+    assert _resolve_embedder(embed_text) is embed_text
+
+
+def test_resolve_embedder_returns_none_for_a_missing_entry() -> None:
+    assert _resolve_embedder(None) is None
+
+
+def test_resolve_embedder_rejects_a_non_string_non_callable() -> None:
+    with pytest.raises(ValueError, match="must be a dotted path or callable"):
+        _resolve_embedder(42)
+
+
+def test_resolve_embedder_rejects_an_empty_dotted_path() -> None:
+    with pytest.raises(ValueError, match="must be a dotted path like"):
+        _resolve_embedder(":")
+    with pytest.raises(ValueError, match="must be a dotted path like"):
+        _resolve_embedder("json:")
+
+
+def test_resolve_embedder_accepts_the_colon_form() -> None:
+    import json
+
+    assert _resolve_embedder("json:dumps") is json.dumps
+
+
+def test_resolve_embedder_rejects_a_resolved_non_callable() -> None:
+    with pytest.raises(ValueError, match="is not callable"):
+        _resolve_embedder("os.path")
