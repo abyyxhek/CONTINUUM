@@ -916,3 +916,117 @@ def test_compaction_with_no_evidence_in_the_window_changes_nothing() -> None:
         for e in outcome.report.statuses
         if e.component is Component.EVIDENCE and e.status is StateStatus.PARTIAL
     ]
+
+
+def _caused_by_events() -> list[Event]:
+    """Two evidence events where the second was caused by the first."""
+    return [
+        Event(
+            run_id="run_4821",
+            sequence=1,
+            type=EventType.EVIDENCE_ADDED,
+            payload={"evidence_id": "ev-a"},
+            event_id="evt-a",
+        ),
+        Event(
+            run_id="run_4821",
+            sequence=2,
+            type=EventType.EVIDENCE_ADDED,
+            payload={"evidence_id": "ev-b", "caused_by": ["evt-a"]},
+            event_id="evt-b",
+        ),
+    ]
+
+
+def _caused_by_state(
+    downstream_source: str = "other",
+    downstream_status: StateStatus = StateStatus.VALID,
+) -> SemanticState:
+    return state(
+        external_dependencies=[ExternalDependency(resource="dataset", version="v3")],
+        evidence=[
+            Evidence(
+                evidence_id="ev-a",
+                source="dataset",
+                provenance=Provenance(source_sequence=1, source_event_id="evt-a"),
+            ),
+            Evidence(
+                evidence_id="ev-b",
+                source=downstream_source,
+                status=downstream_status,
+                provenance=Provenance(source_sequence=2, source_event_id="evt-b"),
+            ),
+        ],
+    )
+
+
+def test_caused_by_taint_reaches_downstream_evidence() -> None:
+    """Staleness walks the caused_by edge: a changed dataset taints the evidence derived from it.
+
+    ``ev-a`` rests on the moved dataset, so it goes STALE; ``ev-b`` was
+    caused by ``ev-a``'s event, so it goes STALE too, with an entry naming
+    the hop it came down.
+    """
+    original = _caused_by_state()
+    outcome = validate_state(
+        original,
+        checkpoint_environment=capture("run_4821", StaticProvider(dataset="v3")),
+        current_environment=capture("run_4821", StaticProvider(dataset="v4")),
+        events=_caused_by_events(),
+    )
+    assert outcome.state.evidence[0].status is StateStatus.STALE
+    assert outcome.state.evidence[1].status is StateStatus.STALE
+    downstream = [
+        e
+        for e in outcome.report.statuses
+        if e.component is Component.EVIDENCE
+        and e.component_id == "ev-b"
+        and e.status is StateStatus.STALE
+    ]
+    assert len(downstream) == 1
+    assert "via caused_by from evt-a" in downstream[0].detail
+    # the input state is untouched
+    assert original.evidence[1].status is StateStatus.VALID
+
+
+def test_caused_by_skips_downstream_evidence_that_is_already_tainted() -> None:
+    """A downstream component the dependency pass already tainted is not tainted twice.
+
+    ``ev-b`` rests on the moved dataset too, so the dependency pass marks it
+    STALE first; the caused_by pass sees the entry already there and moves
+    on instead of adding a second, conflicting one.
+    """
+    outcome = validate_state(
+        _caused_by_state(downstream_source="dataset"),
+        checkpoint_environment=capture("run_4821", StaticProvider(dataset="v3")),
+        current_environment=capture("run_4821", StaticProvider(dataset="v4")),
+        events=_caused_by_events(),
+    )
+    entries = [
+        e
+        for e in outcome.report.statuses
+        if e.component is Component.EVIDENCE and e.component_id == "ev-b"
+    ]
+    assert len(entries) == 1
+    assert entries[0].status is StateStatus.STALE
+    assert "via caused_by" not in entries[0].detail
+
+
+def test_caused_by_skips_downstream_evidence_that_is_not_valid() -> None:
+    """A downstream component already recorded as STALE gets no fresh entry.
+
+    ``ev-b`` arrived STALE and nothing in this run re-taints it, so the
+    caused_by pass leaves it — and its record — exactly as it found them.
+    """
+    outcome = validate_state(
+        _caused_by_state(downstream_status=StateStatus.STALE),
+        checkpoint_environment=capture("run_4821", StaticProvider(dataset="v3")),
+        current_environment=capture("run_4821", StaticProvider(dataset="v4")),
+        events=_caused_by_events(),
+    )
+    assert outcome.state.evidence[1].status is StateStatus.STALE
+    assert not [
+        e
+        for e in outcome.report.statuses
+        if e.component is Component.EVIDENCE and e.component_id == "ev-b"
+    ]
