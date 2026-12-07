@@ -24,8 +24,9 @@ from continuum.models import (
     StateStatus,
 )
 from continuum.state.diff import diff_states, render_diff
-from continuum.storage import SQLiteStorage
+from continuum.storage import RunNotFound, SQLiteStorage
 from continuum.storage.base import RunNotFound
+from continuum.storage.sqlite import SQLiteStorage
 
 
 def make_state(**overrides: object) -> SemanticState:
@@ -209,3 +210,26 @@ def test_rewind_preview_list_runs_raises_when_target_run_missing(tmp_path: Path)
 
         with pytest.raises(RunNotFound):
             view.list_runs()
+
+
+def _preview_view() -> _RewindPreviewStorageView:
+    """A preview view capped at a checkpoint of run_4821."""
+    store = SQLiteStorage(":memory:")
+    store.create_run(Run(run_id="run_4821", goal="Analyze 100 documents"))
+    state = make_state()
+    checkpoint = StateCheckpoint(run_id="run_4821", state=state)
+    return _RewindPreviewStorageView(store, "run_4821", checkpoint)
+
+
+def test_rewind_preview_get_run_returns_the_previewed_run() -> None:
+    view = _preview_view()
+    run = view.get_run("run_4821")
+    assert run.run_id == "run_4821"
+    assert run.goal == "Analyze 100 documents"
+
+
+def test_rewind_preview_get_run_refuses_any_other_run() -> None:
+    """The preview only ever shows the run it was capped at (#2273)."""
+    view = _preview_view()
+    with pytest.raises(RunNotFound, match="other-run"):
+        view.get_run("other-run")
