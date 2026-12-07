@@ -898,3 +898,17 @@ def test_unknown_side_effect_and_run_checkpoint() -> None:
 
     tampered = sealed.model_copy(update={"reason": "tampered"})
     assert tampered.verify() is False
+
+
+def test_finding_payload_confidence_unit_bounds() -> None:
+    from pydantic import ValidationError
+
+    from continuum.models import FindingPayload
+
+    assert FindingPayload(claim="c", confidence=0.0).confidence == 0.0
+    assert FindingPayload(claim="c", confidence=0.5).confidence == 0.5
+    assert FindingPayload(claim="c", confidence=1.0).confidence == 1.0
+
+    for bad in (-0.01, 1.01, float("nan")):
+        with pytest.raises(ValidationError, match="confidence must be within \\[0, 1\\]"):
+            FindingPayload(claim="c", confidence=bad)
