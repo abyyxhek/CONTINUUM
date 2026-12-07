@@ -876,3 +876,23 @@ def test_the_documented_default_timeout_is_the_one_applied(tmp_path: Path) -> No
     p.write_text('{"probes": {"send_invoice": {"command": "check-outbox"}}}', encoding="utf-8")
 
     assert load_reconcilers(p)["send_invoice"]["timeout"] == _DEFAULT_TIMEOUT
+
+
+def test_load_reconcilers_rejects_non_dict_probes_and_non_string_command(tmp_path: Path) -> None:
+    p = tmp_path / "reconcilers.json"
+
+    p.write_text("[]", encoding="utf-8")
+    with pytest.raises(ReconcilerConfigError, match="expected \\{'probes': \\{\\.\\.\\.\\}\\}"):
+        load_reconcilers(p)
+
+    p.write_text('{"probes": []}', encoding="utf-8")
+    with pytest.raises(ReconcilerConfigError, match="expected \\{'probes': \\{\\.\\.\\.\\}\\}"):
+        load_reconcilers(p)
+
+    p.write_text('{"probes": {"send_invoice": "not-an-object"}}', encoding="utf-8")
+    with pytest.raises(ReconcilerConfigError, match="must be an object"):
+        load_reconcilers(p)
+
+    p.write_text('{"probes": {"send_invoice": {"command": 123}}}', encoding="utf-8")
+    with pytest.raises(ReconcilerConfigError, match="needs a string 'command'"):
+        load_reconcilers(p)
