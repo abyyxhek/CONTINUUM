@@ -10,16 +10,20 @@ tests pin both arms plus the boundary paths around them. Tests only: no
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any
 
 import pytest
 
+from continuum.agents import diagnose
 from continuum.agents.diagnose import (
     DoctorReport,
     IdeReport,
     _expand_known_shell_defaults,
     render_report,
 )
+from continuum.mcp.authz import AuthorizationPolicy
 
 
 def test_set_variable_is_expanded(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -131,3 +135,43 @@ def test_server_unhealthy_line() -> None:
 def test_no_server_line_when_server_is_none() -> None:
     """No server section means no server line at all."""
     assert "server:" not in render_report(DoctorReport(ides=(_ide(),)))
+
+
+def _policy_for(host: str) -> AuthorizationPolicy:
+    return AuthorizationPolicy(allowed=[host])
+
+
+def test_scan_mcp_host_reports_a_malformed_dict_container(tmp_path: Path) -> None:
+    """A dict-typed container holding a string is reported, not fatal (#2272)."""
+
+    root = tmp_path / "project"
+    home = tmp_path / "home"
+    root.mkdir()
+    home.mkdir()
+    path = root / ".cursor" / "mcp.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"mcpServers": "not-an-object"}), encoding="utf-8")
+
+    report = diagnose._scan_mcp_host("cursor", root=root, home=home, policy=_policy_for("cursor"))
+
+    assert report.wired is False
+    assert any("is not a cursor config" in detail for detail in report.details)
+
+
+def test_scan_mcp_host_reports_a_malformed_list_container(tmp_path: Path) -> None:
+    """A list-typed container holding a mapping is reported, not fatal (#2272)."""
+
+    root = tmp_path / "project"
+    home = tmp_path / "home"
+    root.mkdir()
+    home.mkdir()
+    path = root / ".continue" / "config.yaml"
+    path.parent.mkdir(parents=True)
+    path.write_text("mcpServers:\n  name: continuum-mcp\n", encoding="utf-8")
+
+    report = diagnose._scan_mcp_host(
+        "continue", root=root, home=home, policy=_policy_for("continue")
+    )
+
+    assert report.wired is False
+    assert any("is not a continue config" in detail for detail in report.details)
