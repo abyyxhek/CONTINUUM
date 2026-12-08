@@ -169,3 +169,30 @@ def test_scan_degrades_gracefully_on_syntax_and_decode_errors_and_bad_pyproject(
     monkeypatch.setattr(Path, "rglob", _raise_oserror)
     empty_graph = DependencyGraph(tmp_path, requirements=["requests"])
     assert empty_graph.files_using("requests") == set()
+
+
+# --- installed-packages failure and common-alias reverse lookup (#2199) ----- #
+
+
+def test_installed_distributions_failure_falls_back_to_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A broken importlib.metadata must not break dependency resolution."""
+    from continuum.analysis import depends as depends_mod
+
+    def _boom() -> dict[str, list[str]]:
+        raise RuntimeError("metadata unavailable")
+
+    monkeypatch.setattr("importlib.metadata.packages_distributions", _boom)
+    depends_mod._installed_packages_distributions.cache_clear()
+    try:
+        assert depends_mod._installed_packages_distributions() == {}
+    finally:
+        depends_mod._installed_packages_distributions.cache_clear()
+
+
+def test_candidate_imports_resolves_common_aliases(tmp_path: Path) -> None:
+    """Well-known import aliases map back to their distributions."""
+    graph = DependencyGraph(tmp_path)
+    assert "pyyaml" in graph._candidate_imports("yaml")
+    assert "pillow" in graph._candidate_imports("pil")
