@@ -220,3 +220,32 @@ def test_anchor_for_checkpoint_id_fallback_when_point_lookup_misses() -> None:
 
     wrapper = StorageWithoutPointLookup(storage)
     assert _anchor_for(wrapper, RUN_ID, cid) == 42
+
+
+# --- corrupted-record refusal (#2195, the remaining arm) ------------------- #
+#
+# The other four branches of _anchor_for (no checkpoints, latest checkpoint,
+# numeric target, foreign checkpoint) are already covered on main; only the
+# CorruptedRecord wrap below was still untested.
+
+
+def test_a_corrupted_checkpoint_is_refused_not_trusted() -> None:
+    """A checkpoint whose record failed validation is refused, never read."""
+    from continuum.storage.base import CorruptedRecord
+
+    storage = _storage()
+    _put_checkpoint(storage, version=1, sequence=1)
+
+    class StorageWithCorruptedCheckpoint:
+        def __init__(self, inner: object) -> None:
+            self._inner = inner
+
+        def get_checkpoint(self, checkpoint_id: str) -> object:
+            raise CorruptedRecord("checksum mismatch")
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(self._inner, name)
+
+    wrapper = StorageWithCorruptedCheckpoint(storage)
+    with pytest.raises(ValueError, match="is corrupted and cannot be trusted"):
+        _anchor_for(wrapper, RUN_ID, "cp_x")
