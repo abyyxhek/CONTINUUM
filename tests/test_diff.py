@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from continuum.checkpoint.diff import _RewindPreviewStorageView
+from continuum.checkpoint.diff import _blocker_descriptions, _RewindPreviewStorageView
 from continuum.models import (
     Component,
     ConstraintPin,
@@ -231,3 +231,43 @@ def test_rewind_preview_get_run_refuses_any_other_run() -> None:
     view = _preview_view()
     with pytest.raises(RunNotFound, match="other-run"):
         view.get_run("other-run")
+
+
+def test_blocker_descriptions_cover_authorizations_and_depended_results() -> None:
+    rationale = {
+        "unsettled_authorizations": [
+            {"approval_id": "approval-1", "sequence": 12},
+            {},
+        ],
+        "depended_results": [
+            {"action_id": "action-1", "key": "result-key", "sequence": 13},
+            {},
+        ],
+        "uncertain_slots": [
+            {"action_id": "action-2", "status": "uncertain", "sequence": 14},
+            {},
+        ],
+    }
+
+    assert _blocker_descriptions(rationale) == (
+        "unsettled authorization approval-1 at seq 12",
+        "unsettled authorization ? at seq ?",
+        "depended result action-1 (result-key) at seq 13",
+        "depended result ? (?) at seq ?",
+        "uncertain slot action-2 (uncertain) at seq 14",
+        "uncertain slot ? (?) at seq ?",
+    )
+
+
+def test_blocker_descriptions_treat_missing_and_none_groups_as_empty() -> None:
+    assert _blocker_descriptions({}) == ()
+    assert (
+        _blocker_descriptions(
+            {
+                "unsettled_authorizations": None,
+                "depended_results": None,
+                "uncertain_slots": None,
+            }
+        )
+        == ()
+    )
