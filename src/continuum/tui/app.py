@@ -456,9 +456,8 @@ class TuiApp:
                 self._queue_reconcile(occurred=True)
             else:
                 self._queue_confirm()
-        elif key == "n":
-            if tab == "actions":
-                self._queue_reconcile(occurred=False)
+        elif key == "n" and tab == "actions":
+            self._queue_reconcile(occurred=False)
         return True
 
     def _move_selection(self, delta: int) -> None:
