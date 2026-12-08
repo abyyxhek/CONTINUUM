@@ -11,6 +11,9 @@ non-string ``action_type`` and an invalid per-tool ``second_model``.
 Also pins the untested ``split_memory_key`` arms (#2327): the non-memory
 refusal, the too-short ``mem:`` and ``memory:`` shapes, and the success
 paths where the record key keeps its colons.
+
+It also pins ``load_second_model_config``'s refusal arms (#2259): invalid
+JSON, a non-object root and a ``second_model`` section the parser rejects.
 """
 
 from __future__ import annotations
@@ -20,7 +23,12 @@ from pathlib import Path
 
 import pytest
 
-from continuum.gate import GateConfigError, load_gate_config, split_memory_key
+from continuum.gate import (
+    GateConfigError,
+    load_gate_config,
+    load_second_model_config,
+    split_memory_key,
+)
 
 
 def _write(path: Path, raw: object) -> Path:
@@ -151,3 +159,51 @@ def test_split_memory_key_keeps_colons_in_memory_record_key() -> None:
 
 def test_split_memory_key_returns_empty_record_key_for_memory_key() -> None:
     assert split_memory_key("memory:store:tenant:ns:") == ("tenant", "")
+
+
+def test_second_model_config_missing_file_returns_none(tmp_path: Path) -> None:
+    assert load_second_model_config(tmp_path / "missing.json") is None
+
+
+def test_second_model_config_invalid_json_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "gate.json"
+    path.write_text("{not json", encoding="utf-8")
+    with pytest.raises(GateConfigError, match="is not valid JSON"):
+        load_second_model_config(path)
+
+
+def test_second_model_config_non_object_root_is_refused(tmp_path: Path) -> None:
+    path = _write(tmp_path / "gate.json", ["not", "an", "object"])
+    with pytest.raises(GateConfigError, match=r"expected \{'tools': \{\.\.\.\}\}"):
+        load_second_model_config(path)
+
+
+def test_second_model_config_absent_section_returns_none(tmp_path: Path) -> None:
+    path = _write(tmp_path / "gate.json", {"tools": {}})
+    assert load_second_model_config(path) is None
+
+
+def test_second_model_config_valid_section_loads(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path / "gate.json",
+        {"second_model": {"provider": "openai", "model": "gpt-4o-mini", "temperature": 0.1}},
+    )
+    config = load_second_model_config(path)
+    assert config is not None
+    assert config.provider == "openai"
+    assert config.model == "gpt-4o-mini"
+    assert config.temperature == 0.1
+    assert config.fallback == "fail_closed"
+    assert config.timeout == 15.0
+
+
+def test_second_model_config_empty_model_is_refused(tmp_path: Path) -> None:
+    path = _write(tmp_path / "gate.json", {"second_model": {"model": ""}})
+    with pytest.raises(GateConfigError, match="'model' must be non-empty"):
+        load_second_model_config(path)
+
+
+def test_second_model_config_non_object_section_is_refused(tmp_path: Path) -> None:
+    path = _write(tmp_path / "gate.json", {"second_model": "wide open"})
+    with pytest.raises(GateConfigError, match="must be an object"):
+        load_second_model_config(path)
