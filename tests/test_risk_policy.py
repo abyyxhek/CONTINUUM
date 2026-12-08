@@ -8,10 +8,11 @@ from pathlib import Path
 import pytest
 
 from continuum.events import EventType
-from continuum.models import Origin, Run
+from continuum.models import Origin, RecoveryMode, Run
 from continuum.recovery.risk import (
     RiskPolicyError,
     evaluate_risk,
+    evaluate_risk_action,
     ingest_risk,
     ingest_risk_json_line,
     is_more_conservative,
@@ -414,3 +415,29 @@ def test_risk_policy_to_dict_returns_plain_copy_with_threshold() -> None:
     as_dict["token_runaway_threshold"] = 0.1
     assert policy["loop"] == "wait"
     assert policy.token_runaway_threshold == 0.5
+
+
+def test_evaluate_risk_action_plain_dict_uses_default_threshold() -> None:
+    """A plain dict policy without a threshold key falls back to 0.8 (#2260)."""
+    policy = {"token_runaway": "wait"}
+    assert evaluate_risk_action("token_runaway", 0.79, policy) == RecoveryMode.WAIT
+    assert evaluate_risk_action("token_runaway", 0.80, policy) == RecoveryMode.ABORT
+
+
+def test_evaluate_risk_action_non_numeric_threshold_falls_back_to_default() -> None:
+    """A threshold float() cannot parse degrades to 0.8 instead of raising (#2260)."""
+    policy = {"token_runaway": "wait", "token_runaway_threshold": "high"}
+    assert evaluate_risk_action("token_runaway", 0.79, policy) == RecoveryMode.WAIT
+    assert evaluate_risk_action("token_runaway", 0.90, policy) == RecoveryMode.ABORT
+
+
+def test_evaluate_risk_action_null_threshold_falls_back_to_default() -> None:
+    """An explicit null threshold is the same as no threshold: 0.8 (#2260)."""
+    policy = {"token_runaway": "wait", "token_runaway_threshold": None}
+    assert evaluate_risk_action("token_runaway", 0.79, policy) == RecoveryMode.WAIT
+    assert evaluate_risk_action("token_runaway", 0.80, policy) == RecoveryMode.ABORT
+
+
+def test_evaluate_risk_action_unknown_mode_returns_none() -> None:
+    """A mode string that is not a RecoveryMode is a no-action, not a crash (#2260)."""
+    assert evaluate_risk_action("loop", 0.5, {"loop": "explode"}) is None
