@@ -925,3 +925,38 @@ def test_resolve_spec_failing_probe_is_an_error(db: str, monkeypatch: pytest.Mon
     assert verdict == "error"
     assert detail == "otel_span probe failed: span store unreachable"
     assert evidence is None
+
+
+@pytest.mark.parametrize(
+    ("error", "shown"),
+    [
+        (OSError("no shell"), "no shell"),
+        (
+            FileNotFoundError(2, "No such file or directory", "/bin/sh"),
+            "[Errno 2] No such file or directory: '/bin/sh'",
+        ),
+    ],
+)
+def test_probe_verdict_that_cannot_start_is_an_error(
+    monkeypatch: pytest.MonkeyPatch, error: OSError, shown: str
+) -> None:
+    """Patched because a shell launch only raises OSError when the shell itself is gone.
+
+    The missing-shell case is the realistic one: ``FileNotFoundError`` is an
+    ``OSError`` subclass, so both spellings land on the same arm and the action
+    stays unsettled instead of looking like a verdict.
+    """
+
+    def cannot_start(*args: object, **kwargs: object) -> None:
+        raise error
+
+    monkeypatch.setattr(reconcilers.subprocess, "run", cannot_start)
+    action = Action(
+        run_id="run_1",
+        action_type="send_invoice",
+        arguments={},
+        status=ActionStatus.STARTED,
+    )
+    verdict, detail = probe_verdict({"command": "anything", "timeout": 5}, action)
+    assert verdict == "error"
+    assert detail == f"probe for 'send_invoice' failed to run: {shown}"
