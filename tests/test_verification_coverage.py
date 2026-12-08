@@ -16,7 +16,11 @@ from __future__ import annotations
 
 import pytest
 
-from continuum.adapters.verification import SecondModelConfig, parse_second_model_config
+from continuum.adapters.verification import (
+    SecondModelConfig,
+    parse_second_model_config,
+    resolve_verifier,
+)
 
 
 def test_an_already_built_config_passes_through() -> None:
@@ -146,3 +150,55 @@ def test_a_blank_or_non_string_primary_model_is_refused() -> None:
             ValueError, match="'primary_model' must be a non-empty string when provided"
         ):
             parse_second_model_config({"model": "m", "primary_model": bad})
+
+
+def test_a_callable_verifier_is_returned_unchanged() -> None:
+    """A callable spec is already a verifier; resolving it is a no-op (#2370)."""
+
+    def _verifier(text: str) -> bool:
+        return text == "ok"
+
+    assert resolve_verifier(_verifier) is _verifier
+
+
+def test_a_missing_verifier_resolves_to_no_verifier() -> None:
+    """``None`` means no verification hook, not an error (#2370)."""
+    assert resolve_verifier(None) is None
+
+
+def test_a_non_string_or_blank_verifier_is_refused() -> None:
+    """Only a callable or a dotted path can name a verifier (#2370)."""
+    for bad in (42, "", "   "):
+        with pytest.raises(ValueError, match="must be a dotted path or callable"):
+            resolve_verifier(bad)
+
+
+def test_a_colon_path_resolves_the_named_callable() -> None:
+    """The ``pkg.mod:fn`` spelling resolves to the named callable (#2370)."""
+    assert resolve_verifier("continuum.adapters.verification:resolve_verifier") is resolve_verifier
+
+
+def test_a_dotted_path_resolves_the_named_callable() -> None:
+    """The ``pkg.mod.fn`` spelling resolves to the named callable (#2370)."""
+    assert resolve_verifier("continuum.adapters.verification.resolve_verifier") is resolve_verifier
+
+
+def test_a_path_with_an_empty_module_or_attribute_is_refused() -> None:
+    """A path missing either half names nothing at all (#2370)."""
+    for bad in (".resolve_verifier", "continuum.adapters.verification."):
+        with pytest.raises(ValueError, match="must be 'pkg.mod:fn' or 'pkg.mod.fn'"):
+            resolve_verifier(bad)
+
+
+def test_an_unresolvable_path_is_refused() -> None:
+    """A missing module or a missing attribute fails closed (#2370)."""
+    with pytest.raises(ValueError, match="cannot resolve verifier"):
+        resolve_verifier("continuum.adapters.no_such_module:fn")
+    with pytest.raises(ValueError, match="cannot resolve verifier"):
+        resolve_verifier("continuum.adapters.verification:no_such_name")
+
+
+def test_a_resolved_non_callable_is_refused() -> None:
+    """Resolving to something that cannot be called is not a verifier (#2370)."""
+    with pytest.raises(ValueError, match="is not callable"):
+        resolve_verifier("os:path")
