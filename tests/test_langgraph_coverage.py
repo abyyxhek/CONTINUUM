@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 import continuum.adapters.langgraph as lg
 from continuum.adapters.langgraph import LangGraphAgentAdapter
+from continuum.events import EventType
 from continuum.models import Run
 from continuum.storage import SQLiteStorage
 from continuum.storage.base import RunNotFound
@@ -74,3 +78,21 @@ def test_checkpoint_node_uses_projected_state_when_events_exist(
         assert result == {}
         restored = adapter.manager.restore("run_lg_2")
         assert restored.state.goal.description == "Projected goal"
+
+
+def test_start_run_refuses_a_log_whose_first_event_is_not_run_started(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A non-empty log that does not open with RUN_STARTED cannot be backfilled (#2375)."""
+    monkeypatch.setattr(lg, "langgraph_available", True)
+    db = str(tmp_path / "lg_first_event.db")
+    with SQLiteStorage(db) as store:
+        adapter = LangGraphAgentAdapter(store)
+        first = SimpleNamespace(type=EventType.TASK_UPDATED)
+
+        def _first_event_only(run_id: str, upto: int | None = None) -> list[object]:
+            return [first]
+
+        monkeypatch.setattr(adapter.storage, "read_events", _first_event_only)
+        with pytest.raises(ValueError, match="does not begin with RUN_STARTED"):
+            adapter.start_run(goal="Refused entry", run_id="run_lg_first")
