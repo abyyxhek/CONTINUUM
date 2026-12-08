@@ -1213,6 +1213,36 @@ def test_load_gateway_tenant_reads_tenant_id(tmp_path: Path) -> None:
     assert load_gateway_tenant(cfg_plain) == "tenant_beta"
 
 
+def test_load_gateway_tenant_missing_file_returns_none(tmp_path: Path) -> None:
+    """An absent gateway config means no bound tenant (#2262)."""
+    assert load_gateway_tenant(tmp_path / "missing.json") is None
+
+
+def test_load_gateway_tenant_invalid_json_returns_none(tmp_path: Path) -> None:
+    """A gateway config that is not valid JSON means no bound tenant (#2262)."""
+    cfg = tmp_path / "gateway.json"
+    cfg.write_text("{not json", encoding="utf-8")
+    assert load_gateway_tenant(cfg) is None
+
+
+def test_load_gateway_tenant_non_object_root_returns_none(tmp_path: Path) -> None:
+    """A gateway config whose root is not an object means no bound tenant (#2262)."""
+    cfg = tmp_path / "gateway.json"
+    cfg.write_text(json.dumps(["not", "an", "object"]), encoding="utf-8")
+    assert load_gateway_tenant(cfg) is None
+
+
+def test_load_gateway_tenant_blank_or_non_string_bound_returns_none(tmp_path: Path) -> None:
+    """A blank or non-string bound tenant is the same as no bound tenant (#2262)."""
+    blank = tmp_path / "gateway_blank.json"
+    blank.write_text(json.dumps({"bound_tenant": "   "}), encoding="utf-8")
+    assert load_gateway_tenant(blank) is None
+
+    numeric = tmp_path / "gateway_numeric.json"
+    numeric.write_text(json.dumps({"bound_tenant": 7}), encoding="utf-8")
+    assert load_gateway_tenant(numeric) is None
+
+
 def test_gateway_cli_tenant_flag() -> None:
     """CLI parser accepts --tenant option for gateway command (#1415)."""
     from continuum.cli.main import build_parser
