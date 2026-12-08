@@ -362,3 +362,28 @@ def test_remove_hooks_keeps_groups_it_cannot_parse(tmp_path: Path) -> None:
     assert groups[0] == "junk-group"
     assert groups[1] == {"matcher": "Write|Edit", "hooks": "not-a-list"}
     assert groups[2]["hooks"] == [{"type": "command", "command": "other-tool"}]
+
+
+def test_is_legacy_precompact_hook_recognises_the_hand_written_recipe() -> None:
+    """The pre-#449 hand-written recipe is recognised, in both spellings (#2371)."""
+    from continuum.clienthooks import _is_legacy_precompact_hook
+
+    assert (
+        _is_legacy_precompact_hook({"command": "continuum observe > precompact-resume.json"})
+        is True
+    )
+    assert (
+        _is_legacy_precompact_hook({"command": "python -m continuum.cli precompact-verify.json"})
+        is True
+    )
+
+
+def test_is_legacy_precompact_hook_rejects_non_string_and_unparsable_commands() -> None:
+    """No marker, no continuum call, or an unparsable command is not legacy (#2371)."""
+    from continuum.clienthooks import _is_legacy_precompact_hook
+
+    assert _is_legacy_precompact_hook({}) is False
+    assert _is_legacy_precompact_hook({"command": 123}) is False
+    assert _is_legacy_precompact_hook({"command": 'continuum "precompact-resume.json'}) is False
+    assert _is_legacy_precompact_hook({"command": "cat precompact-resume.json"}) is False
+    assert _is_legacy_precompact_hook({"command": "continuum observe"}) is False
