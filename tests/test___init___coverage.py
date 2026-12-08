@@ -1,4 +1,9 @@
-"""Targeted coverage tests for continuum.benchmark helpers (issues #2306, #2328)."""
+"""Targeted coverage tests for continuum.benchmark helpers (issues #2306, #2328).
+
+Also pins the package-level lazy ``__getattr__`` (issue #2261): an unknown
+name raises ``AttributeError`` while a lazy adapter name resolves to the real
+class and is cached in the module namespace.
+"""
 
 from __future__ import annotations
 
@@ -8,6 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import continuum
 from continuum.benchmark import MethodResult, _checkpoint_bytes, _to_json
 
 
@@ -94,3 +100,18 @@ def test_to_json_propagates_as_dict_failure() -> None:
 def test_to_json_propagates_unserializable_value() -> None:
     with pytest.raises(TypeError):
         _to_json([SimpleNamespace(as_dict=lambda: {"value": object()})])
+
+
+def test_getattr_unknown_name_raises_attribute_error() -> None:
+    """An unknown top-level name raises AttributeError naming the attribute (#2261)."""
+    with pytest.raises(AttributeError, match="has no attribute 'definitely_not_an_adapter'"):
+        continuum.definitely_not_an_adapter  # noqa: B018
+
+
+def test_getattr_resolves_lazy_adapter_and_caches_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A lazy adapter name resolves to the real class and is cached (#2261)."""
+    from continuum.adapters.langchain import LangChainAgentAdapter
+
+    monkeypatch.delitem(vars(continuum), "LangChainAgentAdapter", raising=False)
+    assert continuum.LangChainAgentAdapter is LangChainAgentAdapter
+    assert vars(continuum)["LangChainAgentAdapter"] is LangChainAgentAdapter
