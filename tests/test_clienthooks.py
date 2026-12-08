@@ -120,3 +120,65 @@ def test_file_facts_are_still_recorded_alongside_a_correlation_id(
     assert payload["path"] == str(written)
     assert payload["bytes"] == len(b"correlated build output" * 4)
     assert payload["sha256"] == hashlib.sha256(b"correlated build output" * 4).hexdigest()
+
+
+def test_is_managed_hook_rejects_non_string_and_unparsable_commands() -> None:
+    from continuum.clienthooks import _is_managed_hook
+
+    assert _is_managed_hook({}, "precompact") is False
+    assert _is_managed_hook({"command": 123}, "precompact") is False
+    assert _is_managed_hook({"command": 'continuum "unclosed'}, "precompact") is False
+    assert _is_managed_hook({"command": "other-tool precompact"}, "precompact") is False
+    assert _is_managed_hook({"command": "continuum observe precompact"}, "precompact") is True
+    assert (
+        _is_managed_hook({"command": "python -m continuum.cli observe precompact"}, "precompact")
+        is True
+    )
+
+
+def test_missing_file_records_path_without_size_or_digest(tmp_path: Path) -> None:
+    """A path that cannot be read records the path and nothing else.
+
+    The absence is itself evidence; the hook does not guess values.
+    """
+    payload = observe_event_payload(
+        {"tool_name": "Write", "tool_input": {"file_path": str(tmp_path / "gone.log")}}
+    )
+    assert payload["path"] == str(tmp_path / "gone.log")
+    assert "bytes" not in payload
+    assert "sha256" not in payload
+
+
+def test_snapshot_failure_is_swallowed_not_fatal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failing snapshot must not fail the observation (lines 234-235).
+
+    The snapshot is best-effort evidence; the durable file facts survive it.
+    """
+    import continuum.environment.file_snapshot as file_snapshot
+
+    written = tmp_path / "built.log"
+    written.write_bytes(b"build output")
+
+    def _boom(path: str, **kwargs: object) -> None:
+        raise RuntimeError("snapshot store unavailable")
+
+    monkeypatch.setattr(file_snapshot, "snapshot_file", _boom)
+    payload = observe_event_payload(
+        {"tool_name": "Write", "tool_input": {"file_path": str(written)}}
+    )
+    assert payload["path"] == str(written)
+    assert payload["bytes"] == len(b"build output")
+    assert payload["sha256"] == hashlib.sha256(b"build output").hexdigest()
+
+
+def test_snapshot_success_still_records_file_facts(tmp_path: Path) -> None:
+    """The success path through the snapshot call keeps the file facts."""
+    written = tmp_path / "built.log"
+    written.write_bytes(b"build output")
+    payload = observe_event_payload(
+        {"tool_name": "Write", "tool_input": {"file_path": str(written)}}
+    )
+    assert payload["bytes"] == len(b"build output")
+    assert payload["sha256"] == hashlib.sha256(b"build output").hexdigest()

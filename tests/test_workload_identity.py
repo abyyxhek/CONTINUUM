@@ -638,3 +638,60 @@ def test_cli_spiffe_rejects_conflicting_workload_provider(tmp_path: Path) -> Non
     )
     assert code == ExitCode.ERROR
     assert "--spiffe requires the SPIFFE provider" in err
+
+
+def test_spiffe_get_identity_success_and_error_wrapping(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from continuum.security.workload_identity import (
+        SpiffeIdentityProvider,
+        WorkloadIdentityUnavailableError,
+    )
+
+    # Empty socket_path fails closed.
+    with pytest.raises(WorkloadIdentityUnavailableError, match="no SPIFFE Workload API socket"):
+        SpiffeIdentityProvider(socket_path="").get_identity()
+
+    # Success path.
+    class _OkClient:
+        def __init__(self, socket_path: str) -> None:
+            self.socket_path = socket_path
+
+        def __enter__(self) -> _OkClient:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def fetch_x509_svid(self) -> object:
+            class _FakeSpiffeId:
+                trust_domain = "example.org"
+
+                def __str__(self) -> str:
+                    return "spiffe://example.org/ns/default/sa/agent"
+
+            return SimpleNamespace(spiffe_id=_FakeSpiffeId())
+
+    prov = SpiffeIdentityProvider(socket_path="unix:///tmp/agent.sock")
+    monkeypatch.setattr(prov, "_spiffe_client_cls", lambda: _OkClient)
+    ident = prov.get_identity()
+    assert ident.spiffe_id == "spiffe://example.org/ns/default/sa/agent"
+    assert ident.provider == "spiffe"
+    assert ident.trust_domain == "example.org"
+
+    # WorkloadIdentityUnavailableError is re-raised directly; other exceptions are wrapped.
+    class _UnavailableClient(_OkClient):
+        def fetch_x509_svid(self) -> object:
+            raise WorkloadIdentityUnavailableError("direct unavailable")
+
+    monkeypatch.setattr(prov, "_spiffe_client_cls", lambda: _UnavailableClient)
+    with pytest.raises(WorkloadIdentityUnavailableError, match="direct unavailable"):
+        prov.get_identity()
+
+    class _OsErrorClient(_OkClient):
+        def fetch_x509_svid(self) -> object:
+            raise OSError("connection refused")
+
+    monkeypatch.setattr(prov, "_spiffe_client_cls", lambda: _OsErrorClient)
+    with pytest.raises(WorkloadIdentityUnavailableError, match="failed to fetch SPIFFE SVID"):
+        prov.get_identity()

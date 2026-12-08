@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from continuum.adapters.verification import ConsensusResult
 from continuum.events import EventType
 from continuum.models import Run
 from continuum.security.provenance import ObservationProvenance, PlanBranch
@@ -402,3 +403,52 @@ def _cli_agree_stub(_prompt: str) -> dict[str, object]:
 
 def _cli_disagree_stub(_prompt: str) -> dict[str, object]:
     return {"agreed": False, "reason": "prompt injection suspected", "confidence": 0.99}
+
+
+# --- verify_observation via a second-model verifier (issue #2267) ------------- #
+
+
+def _agreeing_verifier(prompt: str) -> ConsensusResult:
+    return ConsensusResult(
+        agreed=True, reason="second model agrees", confidence=0.9, status="agreed"
+    )
+
+
+def _disagreeing_verifier(prompt: str) -> ConsensusResult:
+    return ConsensusResult(
+        agreed=False, reason="second model flags it", confidence=0.9, status="disagreed"
+    )
+
+
+def test_verify_observation_second_model_verifier_can_verify() -> None:
+    """A DOM check plus an agreeing second model is two signals: verified (#2267)."""
+
+    obs = verify_observation(
+        "Accept",
+        "hash",
+        dom_snapshot='button text="Accept"',
+        model_verifier=_agreeing_verifier,
+    )
+    assert obs.trust_level == "verified"
+    assert obs.verifier == "dom+consensus"
+
+
+def test_verify_observation_second_model_disagreement_is_contested() -> None:
+    """Two signals that disagree are contested, not merely unverified (#2267)."""
+
+    obs = verify_observation(
+        "Accept",
+        "hash",
+        dom_snapshot='button text="Accept"',
+        model_verifier=_disagreeing_verifier,
+    )
+    assert obs.trust_level == "contested"
+    assert obs.verifier == "dom+consensus"
+
+
+def test_verify_observation_with_no_signal_has_no_verifier() -> None:
+    """With no DOM snapshot and no consensus input, nothing ran at all (#2267)."""
+
+    obs = verify_observation("Accept", "hash")
+    assert obs.trust_level == "unverified"
+    assert obs.verifier is None

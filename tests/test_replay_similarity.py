@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import pytest
 
+from continuum.actions.idempotency import idempotency_key
 from continuum.replay_similarity import (
     SimilarityConfig,
     SimilarityKind,
     _cosine,
+    _resolve_embedder,
     classify_call,
     jaccard,
     similarity,
@@ -510,3 +512,146 @@ def test_similarity_unknown_kind_falls_back_to_zero() -> None:
 
     unknown_cfg = SimpleNamespace(kind="unsupported")
     assert similarity({"a": "alpha"}, {"a": "alpha"}, unknown_cfg) == 0.0  # type: ignore[arg-type]
+
+
+# --- _resolve_embedder (issue #2266) ----------------------------------------- #
+
+
+def test_resolve_embedder_passes_a_callable_through() -> None:
+    """A callable entry is already resolved: it comes back untouched."""
+
+    def embed_text(text: str) -> list[float]:
+        return [float(len(text))]
+
+    assert _resolve_embedder(embed_text) is embed_text
+
+
+def test_resolve_embedder_returns_none_for_a_missing_entry() -> None:
+    assert _resolve_embedder(None) is None
+
+
+def test_resolve_embedder_rejects_a_non_string_non_callable() -> None:
+    with pytest.raises(ValueError, match="must be a dotted path or callable"):
+        _resolve_embedder(42)
+
+
+def test_resolve_embedder_rejects_an_empty_dotted_path() -> None:
+    with pytest.raises(ValueError, match="must be a dotted path like"):
+        _resolve_embedder(":")
+    with pytest.raises(ValueError, match="must be a dotted path like"):
+        _resolve_embedder("json:")
+
+
+def test_resolve_embedder_accepts_the_colon_form() -> None:
+    import json
+
+    assert _resolve_embedder("json:dumps") is json.dumps
+
+
+def test_resolve_embedder_rejects_a_resolved_non_callable() -> None:
+    with pytest.raises(ValueError, match="is not callable"):
+        _resolve_embedder("os.path")
+
+
+def test_exact_key_hit_with_completed_prior_action_replays() -> None:
+    """An exact idempotency-key hit on a completed action is a replay.
+
+    The scan never runs: the caller already knows this operation, so the
+    cached result is returned directly.
+    """
+    exact = str(idempotency_key("send_invoice", None, scope="run_1", key="invoice-1"))
+    prior = {
+        exact: {
+            "action_type": "send_invoice",
+            "status": "completed",
+            "arguments": {"customer": "acme", "invoice_id": "INV-001"},
+        }
+    }
+    kind, match = classify_call(
+        new_key="invoice-1",
+        new_args={"customer": "acme", "invoice_id": "INV-001"},
+        action_type="send_invoice",
+        prior_actions=prior,
+        config=_cfg(),
+        run_id="run_1",
+    )
+    assert kind == "replay"
+    assert match is not None
+    assert match["status"] == "completed"
+
+
+def test_exact_key_hit_with_non_completed_prior_action_is_fresh() -> None:
+    """An exact-key hit on an action that never completed is not a replay.
+
+    The cached result does not exist, so the call executes again instead of
+    returning a result that was never produced.
+    """
+    exact = str(idempotency_key("send_invoice", None, scope="run_1", key="invoice-1"))
+    prior = {
+        exact: {
+            "action_type": "send_invoice",
+            "status": "failed",
+            "arguments": {"customer": "acme", "invoice_id": "INV-001"},
+        }
+    }
+    kind, match = classify_call(
+        new_key="invoice-1",
+        new_args={"customer": "acme", "invoice_id": "INV-001"},
+        action_type="send_invoice",
+        prior_actions=prior,
+        config=_cfg(),
+        run_id="run_1",
+    )
+    assert kind == "fresh"
+    assert match is None
+
+
+def test_non_mapping_prior_arguments_are_skipped_in_the_scan() -> None:
+    """A prior action whose arguments are not a mapping cannot be scored.
+
+    It is skipped rather than crashing the scan, so a later completed action
+    with the same intent still replays.
+    """
+    prior = {
+        "k_broken": {
+            "action_type": "send_invoice",
+            "status": "completed",
+            "arguments": "not-a-mapping",
+        },
+        "k_good": {
+            "action_type": "send_invoice",
+            "status": "completed",
+            "arguments": {"customer": "acme", "invoice_id": "INV-001"},
+        },
+    }
+    kind, match = classify_call(
+        new_key="paraphrased_key",
+        new_args={"invoice_id": "INV-001", "customer": "acme"},
+        action_type="send_invoice",
+        prior_actions=prior,
+        config=_cfg(),
+        run_id="run_1",
+    )
+    assert kind == "replay"
+    assert match is not None
+    assert match["__ledger_key__"] == "k_good"
+
+
+def test_partially_similar_call_is_a_fork() -> None:
+    """A call between the fork and replay thresholds diverges, it does not replay.
+
+    Same customer, different invoice: close enough to share lineage to fork
+    from, too far to reuse the cached result.
+    """
+    cfg = SimilarityConfig(kind="fuzzy", replay_threshold=0.85, fork_threshold=0.40)
+    kind, match = classify_call(
+        new_key="paraphrased_key",
+        new_args={"customer": "acme", "invoice_id": "INV-002"},
+        action_type="send_invoice",
+        prior_actions=PRIOR,
+        config=cfg,
+        run_id="run_1",
+    )
+    assert kind == "fork"
+    assert match is not None
+    assert match["__ledger_key__"] == "k1"

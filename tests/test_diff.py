@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
+from continuum.checkpoint.diff import _RewindPreviewStorageView
 from continuum.models import (
     Component,
     ConstraintPin,
@@ -15,10 +18,13 @@ from continuum.models import (
     PendingWork,
     Progress,
     Provenance,
+    Run,
     SemanticState,
+    StateCheckpoint,
     StateStatus,
 )
 from continuum.state.diff import diff_states, render_diff
+from continuum.storage import RunNotFound, SQLiteStorage
 
 
 def make_state(**overrides: object) -> SemanticState:
@@ -179,3 +185,49 @@ def test_rendered_diff_uses_readable_sigils() -> None:
     assert "+ finding f81" in rendered
     assert "! decision d7" in rendered
     assert "+ external dependency dataset" in rendered
+
+
+def test_rewind_preview_list_runs_returns_only_target_run_and_ignores_limit(tmp_path: Path) -> None:
+    db = str(tmp_path / "preview_list_runs.db")
+    with SQLiteStorage(db) as store:
+        target = store.create_run_started(Run(run_id="run_target", goal="target"))
+        store.create_run_started(Run(run_id="run_other", goal="other"))
+        cp = StateCheckpoint(run_id="run_target", state=make_state(run_id="run_target"))
+        view = _RewindPreviewStorageView(store, "run_target", cp)
+
+        assert view.list_runs() == (target,)
+        assert view.list_runs(limit=0) == (target,)
+        assert view.list_runs(limit=10) == (target,)
+
+
+def test_rewind_preview_list_runs_raises_when_target_run_missing(tmp_path: Path) -> None:
+    db = str(tmp_path / "preview_list_runs_missing.db")
+    with SQLiteStorage(db) as store:
+        cp = StateCheckpoint(run_id="run_missing", state=make_state(run_id="run_missing"))
+        view = _RewindPreviewStorageView(store, "run_missing", cp)
+
+        with pytest.raises(RunNotFound):
+            view.list_runs()
+
+
+def _preview_view() -> _RewindPreviewStorageView:
+    """A preview view capped at a checkpoint of run_4821."""
+    store = SQLiteStorage(":memory:")
+    store.create_run(Run(run_id="run_4821", goal="Analyze 100 documents"))
+    state = make_state()
+    checkpoint = StateCheckpoint(run_id="run_4821", state=state)
+    return _RewindPreviewStorageView(store, "run_4821", checkpoint)
+
+
+def test_rewind_preview_get_run_returns_the_previewed_run() -> None:
+    view = _preview_view()
+    run = view.get_run("run_4821")
+    assert run.run_id == "run_4821"
+    assert run.goal == "Analyze 100 documents"
+
+
+def test_rewind_preview_get_run_refuses_any_other_run() -> None:
+    """The preview only ever shows the run it was capped at (#2273)."""
+    view = _preview_view()
+    with pytest.raises(RunNotFound, match="other-run"):
+        view.get_run("other-run")

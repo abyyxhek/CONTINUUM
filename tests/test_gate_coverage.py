@@ -7,6 +7,10 @@ missing file, invalid JSON and an object-less ``tools`` shape already had
 tests; this module pins the structural arms the loader still left
 uncovered: non-object roots, tools without a string ``key_template``,
 non-string ``action_type`` and an invalid per-tool ``second_model``.
+
+Also pins the untested ``split_memory_key`` arms (#2327): the non-memory
+refusal, the too-short ``mem:`` and ``memory:`` shapes, and the success
+paths where the record key keeps its colons.
 """
 
 from __future__ import annotations
@@ -16,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from continuum.gate import GateConfigError, load_gate_config
+from continuum.gate import GateConfigError, load_gate_config, split_memory_key
 
 
 def _write(path: Path, raw: object) -> Path:
@@ -77,3 +81,73 @@ def test_invalid_tool_second_model_is_refused(tmp_path: Path) -> None:
 def test_a_valid_minimal_registry_loads(tmp_path: Path) -> None:
     path = _write(tmp_path / "gate.json", {"tools": {"edit": {"key_template": "x-{id}"}}})
     assert load_gate_config(path) == {"edit": {"key_template": "x-{id}"}}
+
+
+# --- split_memory_key: cover the untested arms (#2327) ---------------------- #
+
+
+def test_split_memory_key_rejects_non_memory_key() -> None:
+    assert split_memory_key("invoice:acme:7") is None
+
+
+def test_split_memory_key_rejects_empty_key() -> None:
+    assert split_memory_key("") is None
+
+
+def test_split_memory_key_rejects_bare_mem_without_colon() -> None:
+    assert split_memory_key("mem") is None
+
+
+def test_split_memory_key_rejects_near_miss_prefix() -> None:
+    assert split_memory_key("memo:store:tenant:rec") is None
+
+
+def test_split_memory_key_rejects_memory_key_missing_namespace_and_record() -> None:
+    assert split_memory_key("memory:store:tenant") is None
+
+
+def test_split_memory_key_rejects_memory_key_missing_record() -> None:
+    assert split_memory_key("memory:store:tenant:ns") is None
+
+
+def test_split_memory_key_rejects_bare_memory_prefix() -> None:
+    assert split_memory_key("memory:") is None
+
+
+def test_split_memory_key_rejects_mem_key_missing_record() -> None:
+    assert split_memory_key("mem:store:tenant") is None
+
+
+def test_split_memory_key_rejects_mem_key_missing_tenant_and_record() -> None:
+    assert split_memory_key("mem:store") is None
+
+
+def test_split_memory_key_rejects_bare_mem_prefix() -> None:
+    assert split_memory_key("mem:") is None
+
+
+def test_split_memory_key_returns_tenant_and_record_for_mem_key() -> None:
+    assert split_memory_key("mem:pgvector:acme:rec-1") == ("acme", "rec-1")
+
+
+def test_split_memory_key_keeps_colons_in_mem_record_key() -> None:
+    assert split_memory_key("mem:pgvector:acme:doc:section:1") == ("acme", "doc:section:1")
+
+
+def test_split_memory_key_returns_empty_record_key_for_mem_key() -> None:
+    assert split_memory_key("mem:store:tenant:") == ("tenant", "")
+
+
+def test_split_memory_key_returns_tenant_and_record_for_memory_key() -> None:
+    assert split_memory_key("memory:pgvector:tenant_1:kb:doc_10") == ("tenant_1", "doc_10")
+
+
+def test_split_memory_key_keeps_colons_in_memory_record_key() -> None:
+    assert split_memory_key("memory:pgvector:tenant_1:kb:doc:section:1") == (
+        "tenant_1",
+        "doc:section:1",
+    )
+
+
+def test_split_memory_key_returns_empty_record_key_for_memory_key() -> None:
+    assert split_memory_key("memory:store:tenant:ns:") == ("tenant", "")
