@@ -534,3 +534,104 @@ def test_old_code_would_have_passed_incorrectly_new_blocks() -> None:
         assert str(storage.last_sequence("source")) in str(exc.value)
     finally:
         storage.close()
+
+
+# --- validation refusals and explicit source anchors (#2190) ---------------- #
+
+
+def test_an_empty_or_blank_reason_is_refused() -> None:
+    storage = SQLiteStorage(":memory:")
+    try:
+        _make_run(storage, "target")
+        for bad in ("", "   "):
+            with pytest.raises(ValueError, match="a merge needs a stated reason"):
+                approve_merge(storage, "target", reason=bad)
+    finally:
+        storage.close()
+
+
+def test_a_self_merge_is_refused() -> None:
+    storage = SQLiteStorage(":memory:")
+    try:
+        _make_run(storage, "target")
+        with pytest.raises(ValueError, match="cannot merge a run into itself"):
+            approve_merge(storage, "target", source_run_id="target", reason="ok")
+    finally:
+        storage.close()
+
+
+def test_a_negative_target_anchor_is_refused() -> None:
+    storage = SQLiteStorage(":memory:")
+    try:
+        _make_run(storage, "target")
+        with pytest.raises(ValueError, match="anchor_sequence must be non-negative"):
+            approve_merge(storage, "target", reason="ok", anchor_sequence=-1)
+    finally:
+        storage.close()
+
+
+def test_an_anchor_beyond_the_target_head_is_refused() -> None:
+    storage = SQLiteStorage(":memory:")
+    try:
+        _make_run(storage, "target")
+        with pytest.raises(ValueError, match="is beyond run"):
+            approve_merge(storage, "target", reason="ok", anchor_sequence=9999)
+    finally:
+        storage.close()
+
+
+def test_a_negative_source_anchor_is_refused() -> None:
+    storage = SQLiteStorage(":memory:")
+    try:
+        _make_run(storage, "target")
+        _make_run(storage, "source")
+        with pytest.raises(ValueError, match="source_anchor_sequence must be non-negative"):
+            approve_merge(
+                storage,
+                "target",
+                source_run_id="source",
+                reason="ok",
+                source_anchor_sequence=-1,
+            )
+    finally:
+        storage.close()
+
+
+def test_a_source_anchor_beyond_the_source_head_is_refused() -> None:
+    storage = SQLiteStorage(":memory:")
+    try:
+        _make_run(storage, "target")
+        _make_run(storage, "source")
+        with pytest.raises(ValueError, match="is beyond run"):
+            approve_merge(
+                storage,
+                "target",
+                source_run_id="source",
+                reason="ok",
+                source_anchor_sequence=9999,
+            )
+    finally:
+        storage.close()
+
+
+def test_an_explicit_source_anchor_is_recorded_in_the_lineage_event() -> None:
+    storage = SQLiteStorage(":memory:")
+    try:
+        _make_run(storage, "target")
+        _make_run(storage, "source")
+        approve_merge(
+            storage,
+            "target",
+            source_run_id="source",
+            reason="ok",
+            source_anchor_sequence=0,
+        )
+        merged = [
+            event
+            for event in storage.read_all_events("target")
+            if event.type is EventType.RUN_MERGED
+        ]
+        assert len(merged) == 1
+        assert merged[0].payload["source_anchor_sequence"] == 0
+    finally:
+        storage.close()
