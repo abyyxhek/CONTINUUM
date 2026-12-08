@@ -15,11 +15,12 @@ of #1680, and the coverage request on #1875).
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 
 import pytest
 
-from continuum.clienthooks import observe_event_payload
+from continuum.clienthooks import install_client_hook, observe_event_payload
 
 
 def test_valid_correlation_id_is_carried_into_the_observation() -> None:
@@ -182,3 +183,123 @@ def test_snapshot_success_still_records_file_facts(tmp_path: Path) -> None:
     )
     assert payload["bytes"] == len(b"build output")
     assert payload["sha256"] == hashlib.sha256(b"build output").hexdigest()
+
+
+# --- _install_hook malformed settings and skipped groups (#2257) ------------- #
+
+
+def test_install_hook_rejects_settings_that_are_not_an_object(tmp_path: Path) -> None:
+    """A settings file holding valid JSON that is not an object is refused.
+
+    Overwriting it would destroy whatever the operator stored there, so the
+    installer raises instead of guessing.
+    """
+    settings_path = tmp_path / "settings.json"
+    settings_path.write_text("[1, 2]", encoding="utf-8")
+    with pytest.raises(ValueError, match="does not contain a JSON object"):
+        install_client_hook(
+            settings_path,
+            "continuum observe",
+            event_name="PostToolUse",
+            matcher="Write|Edit",
+        )
+
+
+def test_install_hook_rejects_a_hooks_section_that_is_not_an_object(
+    tmp_path: Path,
+) -> None:
+    """A ``hooks`` value that is not an object cannot hold hook lists."""
+    settings_path = tmp_path / "settings.json"
+    settings_path.write_text(json.dumps({"hooks": "not-an-object"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="'hooks' is not an object"):
+        install_client_hook(
+            settings_path,
+            "continuum observe",
+            event_name="PostToolUse",
+            matcher="Write|Edit",
+        )
+
+
+def test_install_hook_rejects_an_event_section_that_is_not_a_list(
+    tmp_path: Path,
+) -> None:
+    """A per-event hooks value that is not a list cannot hold hook groups."""
+    settings_path = tmp_path / "settings.json"
+    settings_path.write_text(
+        json.dumps({"hooks": {"PostToolUse": {"matcher": "Write|Edit"}}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="'hooks.PostToolUse' is not a list"):
+        install_client_hook(
+            settings_path,
+            "continuum observe",
+            event_name="PostToolUse",
+            matcher="Write|Edit",
+        )
+
+
+def test_install_hook_skips_groups_that_do_not_match(tmp_path: Path) -> None:
+    """Groups for another matcher — and entries that are not groups at all — are left alone.
+
+    The installer only reads groups shaped like its own; anything else is
+    someone else's configuration and stays exactly where it was.
+    """
+    settings_path = tmp_path / "settings.json"
+    settings_path.write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "PostToolUse": [
+                        "not-a-group",
+                        {
+                            "matcher": "Other|Tool",
+                            "hooks": [{"type": "command", "command": "something else"}],
+                        },
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    status = install_client_hook(
+        settings_path,
+        "continuum observe",
+        event_name="PostToolUse",
+        matcher="Write|Edit",
+    )
+    assert status == "installed"
+    saved = json.loads(settings_path.read_text(encoding="utf-8"))
+    groups = saved["hooks"]["PostToolUse"]
+    assert groups[0] == "not-a-group"
+    assert groups[1]["hooks"][0]["command"] == "something else"
+    assert groups[2] == {
+        "matcher": "Write|Edit",
+        "hooks": [{"type": "command", "command": "continuum observe"}],
+    }
+
+
+def test_install_hook_skips_a_group_without_a_hooks_list(tmp_path: Path) -> None:
+    """A matching group whose ``hooks`` is not a list is skipped, not crashed on.
+
+    The installer appends a fresh group for its own entry instead of trying
+    to repair the malformed one.
+    """
+    settings_path = tmp_path / "settings.json"
+    settings_path.write_text(
+        json.dumps({"hooks": {"PostToolUse": [{"matcher": "Write|Edit", "hooks": "not-a-list"}]}}),
+        encoding="utf-8",
+    )
+    status = install_client_hook(
+        settings_path,
+        "continuum observe",
+        event_name="PostToolUse",
+        matcher="Write|Edit",
+    )
+    assert status == "installed"
+    saved = json.loads(settings_path.read_text(encoding="utf-8"))
+    groups = saved["hooks"]["PostToolUse"]
+    assert groups[0] == {"matcher": "Write|Edit", "hooks": "not-a-list"}
+    assert groups[1] == {
+        "matcher": "Write|Edit",
+        "hooks": [{"type": "command", "command": "continuum observe"}],
+    }
