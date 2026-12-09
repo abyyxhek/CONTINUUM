@@ -4133,3 +4133,86 @@ def test_match_route_unknown_closed_and_foreign_lookup_exception() -> None:
     )
     assert not d_foreign_err.allow
     assert "no ledger claim" in d_foreign_err.reason
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        [{"host": "api.example.com"}],  # top level is a list, not an object
+        {"upstreams": {"host": "api.example.com"}},  # a mapping, not a list
+        {"upstreams": "api.example.com"},  # a string, not a list
+        {"upstreams": 3},  # a number, not a list
+    ],
+)
+def test_load_gateway_config_rejects_a_non_list_upstreams(tmp_path: Path, payload: object) -> None:
+    """``upstreams`` must be a list; anything else is refused, not guessed (#2380)."""
+    p = tmp_path / "gateway.json"
+    p.write_text(json.dumps(payload))
+    with pytest.raises(GatewayConfigError, match="expected") as excinfo:
+        load_gateway_config(p)
+    assert "upstreams" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("payload", [{}, {"upstreams": []}])
+def test_load_gateway_config_accepts_an_empty_registry(
+    tmp_path: Path, payload: dict[str, object]
+) -> None:
+    """No ``upstreams`` key, or an empty one, loads as no routes (#2380)."""
+    p = tmp_path / "gateway.json"
+    p.write_text(json.dumps(payload))
+    assert load_gateway_config(p) == []
+
+
+@pytest.mark.parametrize(
+    "key_template",
+    [
+        "memory:{store_id}:{namespace}:{record_key}",
+        "mem:{store_id}:{record_key}",
+    ],
+)
+def test_load_gateway_config_requires_a_tenant_in_memory_templates(
+    tmp_path: Path, key_template: str
+) -> None:
+    """A memory template naming every placeholder but the tenant is refused (#2380).
+
+    The ``{tenant}``/``{tenant_id}`` placeholder is what scopes the identity to
+    a tenant; without it the template below is complete in every other respect,
+    so the refusal pins the tenant arm (gateway.py line 255) alone.
+    """
+    bad_cfg = tmp_path / "bad_gw.json"
+    bad_cfg.write_text(
+        json.dumps(
+            {
+                "upstreams": [
+                    {
+                        "host": "vector.internal",
+                        "action_type": "memory_write",
+                        "key_template": key_template,
+                    }
+                ]
+            }
+        )
+    )
+    with pytest.raises(GatewayConfigError, match=r"missing required placeholder\(s\): tenant"):
+        load_gateway_config(bad_cfg)
+
+
+def test_load_gateway_config_accepts_tenant_spelled_without_id(tmp_path: Path) -> None:
+    """``{tenant}`` satisfies the tenant placeholder as ``{tenant_id}`` does (#2380)."""
+    good_cfg = tmp_path / "good_gw.json"
+    good_cfg.write_text(
+        json.dumps(
+            {
+                "upstreams": [
+                    {
+                        "host": "vector.internal",
+                        "action_type": "memory_write",
+                        "key_template": "memory:{store_id}:{tenant}:{namespace}:{record_key}",
+                    }
+                ]
+            }
+        )
+    )
+    routes = load_gateway_config(good_cfg)
+    assert len(routes) == 1
+    assert routes[0].key_template == "memory:{store_id}:{tenant}:{namespace}:{record_key}"
