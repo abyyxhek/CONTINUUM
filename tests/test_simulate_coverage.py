@@ -18,8 +18,12 @@ from __future__ import annotations
 import pytest
 
 from continuum.models import EnvironmentSnapshot, EnvResource
-from continuum.recovery.planner import RepairKind, RepairStep
-from continuum.recovery.simulate import _copy_environment_with_overrides, _parse_step
+from continuum.recovery.planner import RepairKind, RepairPlan, RepairStep
+from continuum.recovery.simulate import (
+    _copy_environment_with_overrides,
+    _parse_step,
+    parse_repair_plan,
+)
 
 
 def test_a_repair_step_passes_through_unchanged() -> None:
@@ -159,3 +163,61 @@ def test_a_missing_base_starts_from_the_target_environment() -> None:
     result = _copy_environment_with_overrides("run_1", None, target, {"pandas"}, {})
     assert result is not None
     assert result.resources["pandas"] == target.resources["pandas"]
+
+
+# --- parse_repair_plan shapes (#2225) -------------------------------------- #
+
+
+def test_parse_repair_plan_passes_an_already_built_plan_through() -> None:
+    plan = RepairPlan(steps=[RepairStep(kind=RepairKind.HUMAN_REVIEW, target="goal")])
+    parsed, overrides = parse_repair_plan(plan)
+    assert parsed is plan
+    assert overrides == {}
+
+
+def test_parse_repair_plan_refuses_a_non_object_non_list() -> None:
+    with pytest.raises(ValueError, match="must be a JSON object or list, got int"):
+        parse_repair_plan(42)
+
+
+def test_parse_repair_plan_reads_a_nested_plan_mapping() -> None:
+    plan, _ = parse_repair_plan(
+        {"plan": {"steps": [{"kind": "reconcile_action", "target": "act_1"}]}}
+    )
+    assert len(plan.steps) == 1
+    assert plan.steps[0].kind is RepairKind.RECONCILE_ACTION
+    assert plan.steps[0].target == "act_1"
+
+
+def test_parse_repair_plan_reads_a_nested_plan_list() -> None:
+    plan, _ = parse_repair_plan({"plan": ["reconcile_action:act_1"]})
+    assert len(plan.steps) == 1
+    assert plan.steps[0].kind is RepairKind.RECONCILE_ACTION
+    assert plan.steps[0].target == "act_1"
+
+
+def test_parse_repair_plan_refuses_a_nested_plan_of_the_wrong_shape() -> None:
+    with pytest.raises(ValueError, match=r"plan\['plan'\] must be a list or object with 'steps'"):
+        parse_repair_plan({"plan": "junk"})
+
+
+def test_parse_repair_plan_refuses_a_mapping_without_any_plan_key() -> None:
+    with pytest.raises(ValueError, match="must contain 'steps', 'plan', or 'repairs'"):
+        parse_repair_plan({})
+
+
+def test_parse_repair_plan_refuses_non_list_steps() -> None:
+    with pytest.raises(ValueError, match="repair steps must be a list"):
+        parse_repair_plan({"steps": "notalist"})
+
+
+def test_parse_repair_plan_reads_the_repairs_alias() -> None:
+    plan, overrides = parse_repair_plan(
+        {
+            "repairs": ["reconcile_action:act_1", "revalidate_dependency:pandas"],
+            "dependency_versions": {"pandas": "2.2"},
+        }
+    )
+    assert len(plan.steps) == 2
+    assert plan.steps[1].kind is RepairKind.REVALIDATE_DEPENDENCY
+    assert overrides["dependency_versions"] == {"pandas": "2.2"}
