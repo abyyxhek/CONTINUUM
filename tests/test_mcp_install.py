@@ -29,17 +29,36 @@ from continuum.mcp import install as mcp_install
 SCRIPTS_DIR = Path(sys.executable).parent
 
 PROTOCOL_VERSION = "2024-11-05"
-#: Thirteen tools: three read-only, ten mutating (``docs/api/mcp.md``). Main
+#: Fourteen tools: three read-only, eleven mutating (``docs/api/mcp.md``). Main
 #: gained ``continuum_compensate_action`` (#1260) after this test was written,
 #: so the count is rechecked against the live server by
 #: ``test_mcp_entrypoint.py``.
-TOOL_COUNT = 13
+TOOL_COUNT = 20
 
 
 def run(*argv: str) -> tuple[int, str, str]:
     out, err = io.StringIO(), io.StringIO()
     code = main(list(argv), out=out, err=err)
     return code, out.getvalue(), err.getvalue()
+
+
+def _imported_continuum(cwd: Path, env: dict[str, str]) -> Path | None:
+    """The ``continuum`` package a subprocess started here would import.
+
+    Resolved, so a symlinked venv and a real directory compare equal. ``None``
+    when the import fails at all, which callers treat as a finding rather than
+    as a reason to skip.
+    """
+    proc = subprocess.run(
+        [sys.executable, "-c", "import continuum; print(continuum.__file__)"],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return None
+    return Path(proc.stdout.strip()).resolve().parent
 
 
 def _fake_missing_mcp(tmp_path: Path) -> Path:
@@ -651,6 +670,35 @@ def test_the_baked_registration_connects_from_a_foreign_cwd(
     env["PATH"] = os.pathsep.join(
         p for p in env.get("PATH", "").split(os.pathsep) if p and Path(p) != SCRIPTS_DIR
     )
+
+    # The spawned entry point imports whatever ``continuum`` this environment
+    # resolves, which is not always the tree under test. One case is the
+    # environment and one is a defect, and they are told apart by asking the
+    # repo root as well: a relative ``PYTHONPATH`` resolves the tree from the
+    # repo root and stops resolving once the child runs from a foreign cwd,
+    # whereas a genuinely misdirected install resolves another copy in both
+    # places. Only the first may be tolerated, because the code under test is
+    # still this tree; the second is a real failure and must be reported, not
+    # skipped. The probe uses ``sys.executable``, the interpreter whose script
+    # directory ``SCRIPTS_DIR`` already names, so it asks the same install the
+    # console script will.
+    tree = (Path(__file__).resolve().parents[1] / "src" / "continuum").resolve()
+    from_root = _imported_continuum(Path(__file__).resolve().parents[1], env)
+    from_child = _imported_continuum(foreign, env)
+    if from_child is None or from_child != tree:
+        if from_root == tree:
+            pytest.skip(
+                "a relative PYTHONPATH stops resolving from the foreign cwd this test "
+                f"uses, so the child would import {from_child} instead of {tree}; run "
+                "the suite with an absolute PYTHONPATH or install this tree"
+            )
+        pytest.fail(
+            f"the spawned entry point imports {from_child}, not this checkout ({tree}), "
+            "and the same is true from the repo root: this environment does not use the "
+            "tree under test, so the install has to be repaired before this test can "
+            "mean anything"
+        )
+
     proc = subprocess.Popen(
         command,
         stdin=subprocess.PIPE,

@@ -19,7 +19,7 @@ import pytest
 from continuum.actions import ActionLedger
 from continuum.actions.grants import GrantDenied, normalize_grant, scan_grants
 from continuum.cli import ExitCode, main
-from continuum.events import EventType
+from continuum.events import Event, EventType
 from continuum.models import Run
 from continuum.storage import SQLiteStorage
 
@@ -170,6 +170,26 @@ def test_absence_of_grants_changes_nothing(db: str) -> None:
     assert spent == {} and by_key == {}
 
 
+def test_scan_grants_skips_non_string_keys() -> None:
+    malformed = Event(
+        run_id="run_1",
+        sequence=1,
+        type=EventType.ACTION_RECORDED,
+        payload={"key": None, "grant": GRANT, "status": "completed"},
+    )
+    assert scan_grants([malformed]) == ({}, {})
+
+
+def test_scan_grants_skips_terminal_events_without_open_grants() -> None:
+    terminal = Event(
+        run_id="run_1",
+        sequence=1,
+        type=EventType.ACTION_RECORDED,
+        payload={"key": "refund:missing", "status": "completed"},
+    )
+    assert scan_grants([terminal]) == ({}, {})
+
+
 # --- audit integrity ------------------------------------------------------------- #
 
 
@@ -253,3 +273,22 @@ async def test_mcp_surface_maps_denial_to_proceed_false(tmp_path: Path) -> None:
         assert body["grant_id"] == "tok_9"
     finally:
         ctx.close()
+
+
+# --- scan_grants skips malformed and grant-less records (#2198) -------------- #
+
+
+def test_scan_grants_skips_a_record_with_no_usable_key(db: str) -> None:
+    """A completed record with a non-string key carries nothing to spend."""
+    with SQLiteStorage(db) as store:
+        store.append_event("run_1", EventType.ACTION_RECORDED, {"key": None, "status": "completed"})
+    spent, by_key = scan_grants(events(db))
+    assert spent == {} and by_key == {}
+
+
+def test_scan_grants_skips_a_completed_record_without_a_grant(db: str) -> None:
+    """A completed record that never carried a grant spends nothing."""
+    with SQLiteStorage(db) as store:
+        store.append_event("run_1", EventType.ACTION_RECORDED, {"key": "k1", "status": "completed"})
+    spent, by_key = scan_grants(events(db))
+    assert spent == {} and by_key == {}

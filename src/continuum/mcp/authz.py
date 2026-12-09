@@ -49,8 +49,8 @@ project chooses. ``continuum mcp install --host cursor`` bakes
 ``CONTINUUM_MCP_MUTATING_CLIENTS=cursor``, and a live probe found the same
 host presenting ``cursor``, ``cursor-vscode`` or ``visual-studio-code``
 depending on the build. On an exact string match every one of those but the
-first connected successfully with 3 of the 13 tools and said nothing, so the
-loss surfaced at the first write the agent attempted.
+first connected successfully with 3 of the then-thirteen tools and said
+nothing, so the loss surfaced at the first write the agent attempted.
 
 Three rules close that without turning the allowlist into a shape an attacker
 can walk through:
@@ -425,6 +425,10 @@ def token_from(context: Any) -> str | None:
     return str(token) if token else None
 
 
+#: Alias matching the internal extractor naming in issue #2138.
+_extract_auth_token = token_from
+
+
 def _parse_aliases(value: str | Iterable[str] | None) -> dict[str, list[str]]:
     """Parse alias declarations into ``{canonical: [alias, ...]}``.
 
@@ -676,6 +680,10 @@ def _from_file(path: Path) -> tuple[list[str], Any, str] | None:
     elif declared is not None and not isinstance(declared, str):
         raise ValueError(f"MCP policy at {path}: 'aliases' must be a string or a list of strings")
     return list(names), declared, str(path)
+
+
+#: Alias matching the client policy loader naming in issue #2138.
+load_client_policy = _from_file
 
 
 def load_policy(

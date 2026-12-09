@@ -64,7 +64,7 @@ from continuum.models import (
 from continuum.plugins import Registry, ValidationRule
 from continuum.recovery.contract import build_contract
 from continuum.recovery.ledger import BudgetStatus, RecoveryLedger, resolve_scope
-from continuum.recovery.observations import collect_observations
+from continuum.recovery.observations import ObservationDrift, Observations, collect_observations
 from continuum.recovery.planner import RepairPlan, plan_repairs
 from continuum.recovery.rules import active_rules, apply_rule_findings, run_validation_rules
 from continuum.recovery.summary import build_informed_retry
@@ -193,53 +193,9 @@ class RecoveryDecision:
 
     def render(self) -> str:
         """Human-readable multi-line rendering of the decision and contract."""
-        lines = [
-            "CONTINUUM RECOVERY",
-            "",
-            f"Run: {self.run_id}",
-            f"Checkpoint: v{self.contract.checkpoint_version}",
-            "",
-            "State validation:",
-        ]
-        for entry in self.validation.report.statuses:
-            mark = "[ok]" if entry.status is StateStatus.VALID else "[!!]"
-            label = entry.component.value.replace("_", " ")
-            identifier = f" {entry.component_id}" if entry.component_id else ""
-            detail = f" - {entry.detail}" if entry.detail else ""
-            rule = f" [rule:{entry.rule}]" if entry.rule else ""
-            lines.append(f"  {mark} {label}{identifier}{detail}{rule}")
+        from continuum.recovery.render import render_decision
 
-        if self.uncertain_actions:
-            lines.append("")
-            lines.append("Action ledger:")
-            for action in self.uncertain_actions:
-                lines.append(
-                    f"  [!!] {action.action_type}: outcome unknown (id {action.action_id[:14]})"
-                )
-        elif self.restored.from_checkpoint:
-            lines.append("")
-            lines.append("Action ledger:  [ok] no uncertain side effects")
-
-        lines += ["", f"Recovery decision: {self.mode.value.upper()}"]
-        for reason in self.rationale:
-            lines.append(f"  because {reason}")
-        # The risk observations that produced this verdict, alongside the prose
-        # rationale, so a reader can cite the event that triggered it (issue
-        # #1424). Absent when the decision came from drift or the ledger alone.
-        if self.contract.triggering_risks:
-            lines.append("Triggering risks:")
-            lines += [f"  {risk_id}" for risk_id in self.contract.triggering_risks]
-
-        if self.plan:
-            lines += ["", "Repairs required:", self.plan.render()]
-
-        permitted = self.next_allowed_action or (
-            "continue"
-            if self.mode is RecoveryMode.RESUME
-            else "none (settle the repairs above first)"
-        )
-        lines += ["", f"Next permitted action: {permitted}"]
-        return "\n".join(lines)
+        return render_decision(self, style="cli")
 
 
 class RecoveryEngine:
@@ -399,9 +355,25 @@ class RecoveryEngine:
             if _ev.source != Origin.HUMAN:
                 continue
 
+            raw_scope = _ev.payload.get("components")
+            if raw_scope is None:
+                raw_scope = _ev.payload.get("scope")
+            if not raw_scope or not isinstance(raw_scope, (str, list, tuple, set)):
+                tokens = ["goal", "progress"]
+            elif isinstance(raw_scope, str):
+                stripped = raw_scope.strip().lower()
+                tokens = [stripped] if stripped else []
+            else:
+                tokens = [
+                    (_c.strip() if isinstance(_c, str) else str(_c).strip()).lower()
+                    for _c in raw_scope
+                    if (_c.strip() if isinstance(_c, str) else _c is not None)
+                ]
+
             # A confirmation covers the registry digest it was recorded
             # against: if the operator changed a predicate afterwards, the old
-            # confirmation must not mask the new mismatch.
+            # confirmation must not mask the new mismatch. Non-pin components
+            # (goal, progress, etc.) remain unaffected by registry edits.
             conf_reg_digest = (
                 _ev.payload.get("registry_digest") if isinstance(_ev.payload, dict) else None
             )
@@ -416,36 +388,12 @@ class RecoveryEngine:
                     _ev.payload.get("predicate_digests") if isinstance(_ev.payload, dict) else None
                 )
                 if curr_reg is not None and curr_reg.digest != conf_reg_digest:
-                    # The registry changed after this confirmation, so it only
-                    # covers components whose predicate digest still matches.
-                    raw_scope = _ev.payload.get("components") or _ev.payload.get("scope")
-                    if isinstance(raw_scope, (list, tuple, set)):
-                        for _c in raw_scope:
-                            if isinstance(_c, str) and _c.lower() not in ("pin", "constraints"):
-                                spec = curr_reg.get(_c)
-                                if (
-                                    spec
-                                    and conf_pred_digests
-                                    and conf_pred_digests.get(_c) == spec.digest
-                                ):
-                                    confirmed_components.add(_c.strip().lower())
+                    for token in tokens:
+                        if _confirmed_across_registry_edit(token, curr_reg, conf_pred_digests):
+                            confirmed_components.add(token)
                     continue
 
-            raw_scope = _ev.payload.get("components")
-            if raw_scope is None:
-                raw_scope = _ev.payload.get("scope")
-            if not raw_scope:
-                confirmed_components.update(["goal", "progress"])
-            elif isinstance(raw_scope, str):
-                confirmed_components.add(raw_scope.strip().lower())
-            elif isinstance(raw_scope, (list, tuple, set)):
-                for _c in raw_scope:
-                    if isinstance(_c, str) and _c.strip():
-                        confirmed_components.add(_c.strip().lower())
-                    elif _c is not None:
-                        confirmed_components.add(str(_c).strip().lower())
-            else:
-                confirmed_components.update(["goal", "progress"])
+            confirmed_components.update(tokens)
 
         # Provenance N-hop staleness (issue #553): the shared archive-aware
         # fetch above feeds the validator so compaction does not launder it.
@@ -702,6 +650,25 @@ class RecoveryEngine:
             risk_rationale = None
             winning_risk_events = []
 
+        # Post-checkpoint file observations (#208): every file a hooked tool
+        # wrote after the checkpoint, re-checked against disk right now, in the
+        # single pass that feeds both the plan/verdict below and the contract
+        # further down. A row that no longer matches is a file that moved after
+        # the recorded write by something the event log does not describe --
+        # exactly the tamper the hooks run outside model control to catch
+        # (#210) -- so it escalates instead of decorating the contract.
+        after_sequence = 0
+        latest_version = self.storage.latest_version(run_id)
+        if latest_version is not None:
+            after_sequence = latest_version.source_sequence
+        try:
+            observations = collect_observations(self.storage, run_id, after_sequence=after_sequence)
+        except CorruptedRecord:
+            # A log that cannot be read costs the section, not the verdict
+            # (#1907): drift is unknowable rather than assumed clean, and the
+            # corrupted record has already escalated through the ledger branch.
+            observations = Observations()
+
         plan = plan_repairs(
             validation.report.statuses,
             uncertain_actions=uncertain,
@@ -714,6 +681,7 @@ class RecoveryEngine:
             # (issue #1423 review).
             risk_events=signals_from_events(winning_risk_events),
             state=validation.state,
+            observation_drift=observations.drift,
         )
         liveness_advisory = None
         liveness_breaches = 0
@@ -745,6 +713,7 @@ class RecoveryEngine:
             risk_rationale=risk_rationale,
             exhausted_dependencies=exhausted_dependencies,
             run_budget_exhausted=run_budget_exhausted,
+            observation_drift=observations.drift,
         )
 
         if unreadable_ledger is not None:
@@ -805,17 +774,10 @@ class RecoveryEngine:
 
         reason = "; ".join(rationale) if rationale else validation.report.reason
 
-        # Post-checkpoint file observations (#208): informational evidence for
-        # the resuming agent, never a factor in the decision itself -- so a log
-        # that cannot be read costs the section, not the verdict (#1907).
-        after_sequence = 0
-        latest_version = self.storage.latest_version(run_id)
-        if latest_version is not None:
-            after_sequence = latest_version.source_sequence
-        try:
-            observations = collect_observations(self.storage, run_id, after_sequence=after_sequence)
-        except CorruptedRecord:
-            observations = []
+        # Post-checkpoint file observations were collected once, above the plan,
+        # so the rows the contract renders are the same rows the verdict was
+        # computed from: two collections would re-read the files and could each
+        # see a different disk (PR #1551 review).
 
         # Build liveness section for contract
         liveness_section = None
@@ -836,7 +798,7 @@ class RecoveryEngine:
             reason=reason,
             scope=scope,
             budget=self._budget_for(run_id, scope, plan),
-            post_checkpoint_observations=observations,
+            post_checkpoint_observations=observations.rows,
             liveness=liveness_section,
             triggering_risks=triggering_risks,
             admissibility=admissibility,
@@ -1048,6 +1010,7 @@ class RecoveryEngine:
         risk_rationale: str | None = None,
         exhausted_dependencies: Collection[str] = (),
         run_budget_exhausted: bool = False,
+        observation_drift: Sequence[ObservationDrift] = (),
     ) -> tuple[RecoveryMode, tuple[str, ...]]:
         """Collect a proposal per signal and return the most cautious."""
         proposals: list[tuple[RecoveryMode, str]] = []
@@ -1116,6 +1079,30 @@ class RecoveryEngine:
                 (
                     RecoveryMode.REPAIR_AND_RESUME,
                     f"{len(needs_repair)} component(s) need repair before continuing",
+                )
+            )
+
+        # A file the hooks recorded no longer matches disk (#208): something
+        # changed it after the recorded write and outside the event log, so
+        # content whose provenance the log cannot explain would underlie any
+        # further work. REPAIR_AND_RESUME, not REQUEST_HUMAN: unlike an external
+        # side effect, the file is right here and can be re-read and
+        # re-checkpointed locally, so an automatic step is an honest offer
+        # rather than a human gate that noise from unhooked tools would trip
+        # constantly.
+        if observation_drift:
+            changed = sum(1 for d in observation_drift if d.status == "changed")
+            missing = len(observation_drift) - changed
+            tally = ", ".join(
+                f"{count} {label}"
+                for count, label in ((changed, "changed"), (missing, "missing"))
+                if count
+            )
+            proposals.append(
+                (
+                    RecoveryMode.REPAIR_AND_RESUME,
+                    f"{len(observation_drift)} observed file(s) drifted since the "
+                    f"checkpoint ({tally})",
                 )
             )
 
@@ -1205,3 +1192,27 @@ class RecoveryEngine:
             dict.fromkeys(reason for proposed, reason in proposals if proposed is mode)
         )
         return mode, rationale
+
+
+def _confirmed_across_registry_edit(
+    token: str,
+    curr_reg: Any,
+    conf_pred_digests: Any,
+) -> bool:
+    """Return whether a confirmed component token remains valid after a registry edit.
+
+    Blanket ``pin``/``constraints`` scopes are dropped. Constraint ids are
+    matched case-insensitively against ``curr_reg`` so mixed-case ids cannot
+    fall through as non-constraint components, and stay confirmed only when
+    their recorded predicate digest matches the current spec's canonical digest.
+    Non-pin components (``goal``, ``progress``, dependencies) stay confirmed.
+    """
+    if token in ("pin", "constraints"):
+        return False
+    spec = next((s for s in curr_reg if s.id.lower() == token), None)
+    if spec is None:
+        return True
+    if not isinstance(conf_pred_digests, dict):
+        return False
+    recorded = conf_pred_digests.get(spec.id)
+    return bool(recorded == spec.digest)

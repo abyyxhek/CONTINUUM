@@ -2,6 +2,8 @@
 
 The four acceptance criteria, against the real ledger and the real event log:
 
+
+
 1. a crash between intercept and complete is settled by an otel_span probe,
    citing span ids;
 2. an artifact_check probe proves occurred=false for a claimed-but-absent write;
@@ -23,9 +25,13 @@ from continuum.events import EventType
 from continuum.evidence import (
     ArtifactCheckReconciler,
     OtelSpanReconciler,
+    build_probe,
+    detect_discrepancies,
     ebpf_collector_available,
+    resolve_artifact_path,
 )
-from continuum.models import ActionStatus, Origin, Run
+from continuum.evidence import ReconcilerConfigError as ProbeConfigError
+from continuum.models import Action, ActionStatus, Origin, Run
 from continuum.otel import record_span
 from continuum.reconcilers import ReconcilerConfigError, load_reconcilers
 from continuum.storage import SQLiteStorage
@@ -217,6 +223,80 @@ def test_otel_span_settles_from_completed_span_after_earlier_failed_span(
         assert resolution is not None
         assert resolution.occurred is True
         assert "span_success" in resolution.note
+
+
+def test_otel_span_declines_an_action_with_no_claim_event(db: str, tmp_path: Path) -> None:
+    """A matching span settles nothing when the action was never claimed.
+
+    Without an ACTION_RECORDED event there is no "after the claim" to search
+    and no provenance to cite, so resolve declines even though a span for the
+    same tool and path is in the log.
+    """
+    target = tmp_path / "out.txt"
+    with SQLiteStorage(db) as store:
+        record_span(
+            store,
+            "execute_tool",
+            {"gen_ai.tool.name": "write_file", "file_path": str(target)},
+            span_id="span_orphan",
+        )
+
+    probe = OtelSpanReconciler(SQLiteStorage(db), "run_1")
+    action = Action(
+        action_id="action_never_claimed",
+        run_id="run_1",
+        action_type="write_file",
+        arguments={"path": str(target)},
+    )
+    assert probe.resolve(action) is None
+
+
+def test_otel_span_skips_non_tool_events_after_the_claim(db: str, tmp_path: Path) -> None:
+    """Events that are neither completed nor failed spans are skipped.
+
+    A tool call recorded after the claim but not yet completed must not stop
+    the search: the later completed span still settles the action.
+    """
+    target = tmp_path / "out.txt"
+    claim(db, "write_file", target)
+    with SQLiteStorage(db) as store:
+        store.append_event(
+            "run_1",
+            EventType.TOOL_CALLED,
+            {"tool": "write_file", "path": str(target)},
+        )
+        record_span(
+            store,
+            "execute_tool",
+            {"gen_ai.tool.name": "write_file", "file_path": str(target)},
+            span_id="span_after",
+            trace_id="trace_after",
+        )
+
+    probe = OtelSpanReconciler(SQLiteStorage(db), "run_1")
+    with SQLiteStorage(db) as store:
+        action = ActionLedger(store, "run_1").pending()[0]
+        resolution = probe.resolve(action)
+    assert resolution is not None
+    assert resolution.occurred is True
+    assert "span_after" in resolution.note
+
+
+def test_otel_span_ignores_only_non_tool_events_after_the_claim(db: str, tmp_path: Path) -> None:
+    """Non-tool events alone after the claim are not evidence of anything."""
+    target = tmp_path / "out.txt"
+    claim(db, "write_file", target)
+    with SQLiteStorage(db) as store:
+        store.append_event(
+            "run_1",
+            EventType.TOOL_CALLED,
+            {"tool": "write_file", "path": str(target)},
+        )
+
+    probe = OtelSpanReconciler(SQLiteStorage(db), "run_1")
+    with SQLiteStorage(db) as store:
+        action = ActionLedger(store, "run_1").pending()[0]
+        assert probe.resolve(action) is None
 
 
 # --- AC2: artifact_check proves absence ----------------------------------- #
@@ -526,3 +606,86 @@ def test_stat_mtime_is_utc_aware(tmp_path: Path) -> None:
     parsed_dt = datetime.fromisoformat(mtime_str)
     assert parsed_dt.tzinfo is not None
     assert parsed_dt == datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
+
+
+def test_same_timestamp_handles_iso_variants_invalid_and_non_strings() -> None:
+    from continuum.interchange.evidence import _same_timestamp
+
+    assert _same_timestamp("2026-12-07T10:00:00Z", "2026-12-07T10:00:00Z") is True
+    assert _same_timestamp("2026-12-07T10:00:00+00:00", "2026-12-07T10:00:00Z") is True
+    assert _same_timestamp("not-a-timestamp", "2026-12-07T10:00:00Z") is False
+    assert _same_timestamp(123, 456) is False
+    assert _same_timestamp(None, "2026-12-07T10:00:00Z") is False
+
+
+# --- missing-claim guards, path fallbacks, and probe errors (#2191) -------- #
+
+
+def test_otel_span_returns_none_when_no_claim_exists(db: str, tmp_path: Path) -> None:
+    """A probe cannot settle an action the log never recorded."""
+    target = tmp_path / "out.txt"
+    action = Action(run_id="run_1", action_type="write_file", arguments={"path": str(target)})
+    probe = OtelSpanReconciler(SQLiteStorage(db), "run_1")
+    assert probe.resolve(action) is None
+
+
+def test_otel_span_citation_without_span_or_trace_ids(db: str, tmp_path: Path) -> None:
+    """A span without ids is cited by event id and sequence only."""
+    target = tmp_path / "out.txt"
+    claim(db, "write_file", target)
+    with SQLiteStorage(db) as store:
+        record_span(
+            SQLiteStorage(db),
+            "execute_tool",
+            {"gen_ai.tool.name": "write_file", "file_path": str(target)},
+        )
+        assert store.read_all_events("run_1")[-1].payload.get("span_id") is None
+
+    probe = OtelSpanReconciler(SQLiteStorage(db), "run_1")
+    with SQLiteStorage(db) as store:
+        action = ActionLedger(store, "run_1").pending()[0]
+        resolution = probe.resolve(action)
+    assert resolution is not None
+    assert resolution.note.startswith("settled from event ")
+    assert "span " not in resolution.note and "trace " not in resolution.note
+    assert "span_id" not in resolution.result and "trace_id" not in resolution.result
+
+
+def test_resolve_artifact_path_prefers_a_literal_path() -> None:
+    action = Action(run_id="run_1", action_type="write_file", arguments={"path": "/tmp/x.txt"})
+    assert resolve_artifact_path({"path": "/tmp/lit.txt"}, action) == "/tmp/lit.txt"
+
+
+def test_resolve_artifact_path_returns_none_when_nothing_resolves() -> None:
+    action = Action(run_id="run_1", action_type="write_file", arguments={})
+    assert resolve_artifact_path({"path_key": "missing"}, action) is None
+    assert resolve_artifact_path({}, action) is None
+
+
+def test_artifact_check_with_no_resolvable_path_returns_none(db: str, tmp_path: Path) -> None:
+    target = tmp_path / "out.txt"
+    claim(db, "write_file", target)
+    probe = ArtifactCheckReconciler(None, path_key="missing_key")
+    with SQLiteStorage(db) as store:
+        action = ActionLedger(store, "run_1").pending()[0]
+        assert probe.resolve(action) is None
+
+
+def test_detect_discrepancies_skips_an_unresolvable_artifact_check(db: str, tmp_path: Path) -> None:
+    target = tmp_path / "out.txt"
+    claim(db, "write_file", target)
+    with SQLiteStorage(db) as store:
+        findings = detect_discrepancies(
+            store,
+            "run_1",
+            {"write_file": {"type": "artifact_check", "path_key": "missing_key"}},
+        )
+    assert findings == []
+
+
+def test_build_probe_refuses_an_unknown_type(db: str) -> None:
+    with (
+        SQLiteStorage(db) as store,
+        pytest.raises(ProbeConfigError, match="unknown probe type 'unknown'"),
+    ):
+        build_probe({"type": "unknown"}, store, "run_1")

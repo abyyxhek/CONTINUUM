@@ -95,30 +95,208 @@ def test_truncation_is_detectable() -> None:
         _make_run(store)
         primitives = export_evidence(store, "run_1")
         assert verify_export(primitives) is True
+        assert (
+            verify_export(
+                primitives,
+                expected_count=len(primitives),
+                expected_head=primitives[-1].content_hash,
+            )
+            is True
+        )
         # Drop a middle line, so sequence and prev_hash break
         truncated = primitives[:2] + primitives[3:]
         assert verify_export(truncated) is False
-        # Tail truncation is detectable by length and final hash mismatch
-        # (a prefix is internally consistent but the receiver knows the
-        # expected count/final hash from verify() and will see a mismatch).
+        # Tail truncation is detected when expected stream bounds are verified.
         tail_truncated = primitives[:-1]
         assert len(tail_truncated) != len(primitives)
         assert tail_truncated[-1].content_hash != primitives[-1].content_hash
-        # The truncated prefix itself is still internally consistent when
-        # checked in isolation (as any prefix of a valid chain is), but its
-        # final hash does not match the full chain's head, which is how the
-        # receiver detects truncation against the store's head hash.
-        # Tamper a payload: verify_export takes the serialized shape too, so
-        # model_dump() is what a receiver would hand it after editing a line.
-        tampered = [p.model_dump() for p in primitives]
-        tampered[1]["payload"] = {"tampered": True}
-        # Recompute would fail because content_hash no longer matches signature
-        # but our verify checks content_hash vs stable_hash(signature_inputs);
-        # tampering payload without updating signature_inputs will still pass
-        # that check, but we also need to check that content_hash was derived
-        # from the original event. To simulate tampering of the hash itself:
-        tampered[1]["content_hash"] = "0" * 64
+        assert verify_export(tail_truncated, expected_count=len(primitives)) is False
+        assert (
+            verify_export(
+                tail_truncated,
+                expected_head=primitives[-1].content_hash,
+            )
+            is False
+        )
+        # Tampering readable payload alone is detected without modifying hashes
+        tampered_payload = [p.model_dump() for p in primitives]
+        tampered_payload[1]["payload"] = {"tampered": True}
+        assert verify_export(tampered_payload) is False
+        # Tampering the content hash itself is also detected
+        tampered_hash = [p.model_dump() for p in primitives]
+        tampered_hash[1]["content_hash"] = "0" * 64
+        assert verify_export(tampered_hash) is False
+
+
+def test_verify_export_rejects_tampered_readable_fields() -> None:
+    with SQLiteStorage(":memory:") as store:
+        store.create_run(Run(run_id="run_1", goal="test goal"))
+        store.append_event("run_1", EventType.RUN_STARTED, {"goal": "test goal"})
+        store.append_event(
+            "run_1",
+            EventType.TOOL_CALLED,
+            {"tool": "bash", "command": "ls"},
+            source=Origin.EXTERNAL_AGENT,
+        )
+        store.append_event(
+            "run_1",
+            EventType.DEPENDENCY_DECLARED,
+            {"resource": "res_1", "version": "1.0.0", "evidence": ["ev_1"]},
+        )
+        store.append_event(
+            "run_1",
+            EventType.STATE_CHECKPOINTED,
+            {"checkpoint_id": "cp_1", "version": 2, "trigger": "step"},
+        )
+        primitives = export_evidence(store, "run_1")
+        assert verify_export(primitives) is True
+
+        base = [p.model_dump() for p in primitives]
+
+        # 1. Tampering origin (e.g. promoting external_agent to human)
+        tampered = [dict(d) for d in base]
+        tampered[1]["origin"] = "human"
         assert verify_export(tampered) is False
+
+        # 2. Tampering timestamp
+        tampered = [dict(d) for d in base]
+        tampered[0]["timestamp"] = "1970-01-01T00:00:00+00:00"
+        assert verify_export(tampered) is False
+
+        # 3. Tampering run_id
+        tampered = [dict(d) for d in base]
+        tampered[0]["run_id"] = "tampered_run"
+        assert verify_export(tampered) is False
+
+        # 4. Tampering event_id
+        tampered = [dict(d) for d in base]
+        tampered[0]["event_id"] = "fake_event_id"
+        assert verify_export(tampered) is False
+
+        # 5. Tampering event_type
+        tampered = [dict(d) for d in base]
+        tampered[0]["event_type"] = "RUN_FAILED"
+        assert verify_export(tampered) is False
+
+        # 6. Tampering kind
+        tampered = [dict(d) for d in base]
+        tampered[0]["kind"] = "observation"
+        assert verify_export(tampered) is False
+
+        # 7. Tampering observation observed_at
+        obs_idx = next(i for i, p in enumerate(base) if p["kind"] == "observation")
+        tampered = [dict(d) for d in base]
+        tampered[obs_idx]["observed_at"] = "1970-01-01T00:00:00+00:00"
+        assert verify_export(tampered) is False
+
+        # 8. Tampering relation source_id and target_id
+        rel_idx = next(i for i, p in enumerate(base) if p["kind"] == "relation")
+        tampered = [dict(d) for d in base]
+        tampered[rel_idx]["source_id"] = "tampered_source"
+        assert verify_export(tampered) is False
+
+        tampered = [dict(d) for d in base]
+        tampered[rel_idx]["target_id"] = "tampered_target"
+        assert verify_export(tampered) is False
+
+        # 9. Tampering checkpoint fields (checkpoint_id, version, trigger)
+        cp_idx = next(i for i, p in enumerate(base) if p["kind"] == "checkpoint")
+        tampered = [dict(d) for d in base]
+        tampered[cp_idx]["checkpoint_id"] = "tampered_cp"
+        assert verify_export(tampered) is False
+
+        tampered = [dict(d) for d in base]
+        tampered[cp_idx]["version"] = 999
+        assert verify_export(tampered) is False
+
+        tampered = [dict(d) for d in base]
+        tampered[cp_idx]["trigger"] = "tampered_trigger"
+        assert verify_export(tampered) is False
+
+
+def test_verify_export_event_checkpoint_integrity_hash_limitation() -> None:
+    # The event-backed checkpoint primitive's integrity_hash mirrors the
+    # checkpoint record the exporter looked up, and the event's signature
+    # inputs do not anchor it, so verify_export cannot cross-check it on this
+    # path. This pins that known limitation: a receiver holding the checkpoint
+    # records must compare it against StateCheckpoint.integrity_hash itself.
+    with SQLiteStorage(":memory:") as store:
+        store.create_run(Run(run_id="run_1", goal="test goal"))
+        store.append_event("run_1", EventType.RUN_STARTED, {"goal": "test goal"})
+        store.append_event(
+            "run_1",
+            EventType.STATE_CHECKPOINTED,
+            {"checkpoint_id": "cp_1", "version": 1, "trigger": "step"},
+        )
+        primitives = export_evidence(store, "run_1")
+        assert verify_export(primitives) is True
+
+        cp_idx = next(i for i, p in enumerate(primitives) if p.kind == "checkpoint")
+        tampered = [p.model_dump() for p in primitives]
+        tampered[cp_idx]["integrity_hash"] = "0" * 64
+        assert verify_export(tampered) is True
+
+
+def test_verify_export_checkpoint_record_primitive() -> None:
+    from continuum.models import Goal, StateCheckpoint
+    from continuum.state.semantic import SemanticState
+
+    state = SemanticState(run_id="run_1", goal=Goal(description="goal"))
+    cp = StateCheckpoint(
+        checkpoint_id="cp_rec_1",
+        run_id="run_1",
+        version=1,
+        trigger="manual",
+        state=state,
+    ).sealed()
+    prim = EvidencePrimitive.for_checkpoint(cp, sequence=1, prev_hash=None)
+    assert verify_export([prim]) is True
+
+    # Tamper checkpoint_id
+    tampered = [prim.model_dump()]
+    tampered[0]["checkpoint_id"] = "other_id"
+    assert verify_export(tampered) is False
+
+    # Tamper version
+    tampered = [prim.model_dump()]
+    tampered[0]["version"] = 42
+    assert verify_export(tampered) is False
+
+    # Tamper trigger
+    tampered = [prim.model_dump()]
+    tampered[0]["trigger"] = "automatic"
+    assert verify_export(tampered) is False
+
+    # Tamper timestamp
+    tampered = [prim.model_dump()]
+    tampered[0]["timestamp"] = "1970-01-01T00:00:00+00:00"
+    assert verify_export(tampered) is False
+
+    # Tamper origin
+    tampered = [prim.model_dump()]
+    tampered[0]["origin"] = "human"
+    assert verify_export(tampered) is False
+
+    # Tamper payload
+    tampered = [prim.model_dump()]
+    tampered[0]["payload"] = {"checkpoint_id": "cp_rec_1", "version": 2, "trigger": "manual"}
+    assert verify_export(tampered) is False
+
+    # Tamper integrity_hash
+    tampered = [prim.model_dump()]
+    tampered[0]["integrity_hash"] = "0" * 64
+    assert verify_export(tampered) is False
+
+
+def test_verify_export_bounds_and_edge_cases() -> None:
+    assert verify_export([]) is True
+    assert verify_export([], expected_count=0) is True
+    assert verify_export([], expected_count=1) is False
+    assert verify_export([], expected_head="abc") is False
+
+    # Non-mapping or corrupt item
+    assert verify_export(["not-a-mapping"]) is False
+    assert verify_export([{"sequence": 1, "signature_inputs": None}]) is False
 
 
 def test_four_primitive_kinds_present() -> None:
@@ -390,3 +568,141 @@ def test_relation_endpoint_extraction_lives_on_the_model() -> None:
     # A payload that names no endpoint stays None rather than raising.
     bare = ev.model_copy(update={"payload": {"note": "no endpoints here"}})
     assert Relation.from_event(bare, **common).source_id is None
+
+
+# --- classification and verification edge cases (issue #1989) ------------------ #
+
+
+def test_observation_events_classify_to_the_observation_primitive() -> None:
+    """Observation event types map to ``Observation`` with ``observed_at`` set
+    (#1989): the classifier routes them off the event type, and the primitive
+    records the event timestamp in the field the kind exists to carry."""
+    with SQLiteStorage(":memory:") as store:
+        _make_run(store)
+        store.append_event("run_1", EventType.STATE_VALIDATED, {"checksum": "abc", "ok": True})
+        store.append_event("run_1", EventType.PERCEPTION_OBSERVED, {"note": "env stable"})
+        store.append_event("run_1", EventType.TOOL_COMPLETED, {"tool": "grep", "ok": True})
+        observed_types = {
+            EventType.STATE_VALIDATED,
+            EventType.PERCEPTION_OBSERVED,
+            EventType.TOOL_COMPLETED,
+        }
+        observed = [e for e in store.read_events("run_1") if e.type in observed_types]
+        assert len(observed) == 3
+        primitives = export_evidence(store, "run_1")
+
+    observations = [p for p in primitives if isinstance(p, Observation)]
+    assert {p.event_id for p in observations} == {e.event_id for e in observed}
+    for prim in observations:
+        ev = next(e for e in observed if e.event_id == prim.event_id)
+        assert prim.kind == "observation"
+        assert prim.event_type == ev.type.value
+        assert prim.observed_at == ev.timestamp.isoformat()
+        assert prim.payload == dict(ev.payload)
+        assert stable_hash(prim.signature_inputs) == prim.content_hash
+    # The observation events close the chain, which must still verify.
+    assert verify_export(primitives) is True
+
+
+def test_checkpoint_record_without_a_log_event_is_exported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A checkpoint record the event stream missed is exported anyway (#1989):
+    ``EvidencePrimitive.for_checkpoint`` builds a record-only primitive whose
+    sequence continues the event chain, so the export still covers every
+    stored object and the chain still verifies."""
+    from continuum.models import Goal, SemanticState, StateCheckpoint
+
+    with SQLiteStorage(":memory:") as store:
+        _make_run(store)
+        orphan = StateCheckpoint(
+            checkpoint_id="cp_orphan",
+            run_id="run_1",
+            version=1,
+            trigger="manual",
+            state=SemanticState(run_id="run_1", goal=Goal(description="g")),
+        ).sealed()
+        assert orphan.integrity_hash is not None
+        # put_checkpoint writes the record without the STATE_CHECKPOINTED event
+        # CheckpointManager would append, which is exactly the gap the
+        # record-only export branch exists for.
+        store.put_checkpoint(orphan)
+
+        # Spy on the constructor so the test proves the record-only path ran
+        # rather than inferring it from the emitted shape alone.
+        calls: list[str] = []
+        original = EvidencePrimitive.for_checkpoint
+
+        def spy(
+            _cls: type[EvidencePrimitive],
+            cp: StateCheckpoint,
+            *,
+            sequence: int,
+            prev_hash: str | None,
+        ) -> EvidencePrimitive:
+            calls.append(cp.checkpoint_id)
+            return original(cp, sequence=sequence, prev_hash=prev_hash)
+
+        monkeypatch.setattr(EvidencePrimitive, "for_checkpoint", classmethod(spy))
+        primitives = export_evidence(store, "run_1")
+
+    assert calls == ["cp_orphan"]
+    exported = [p for p in primitives if isinstance(p, Checkpoint)]
+    assert any(p.checkpoint_id == "cp_orphan" for p in exported)
+    prim = next(p for p in exported if p.checkpoint_id == "cp_orphan")
+    # With no event to name, the checkpoint's own id and the event type it
+    # would have had stand in.
+    assert prim.event_id == "cp_orphan"
+    assert prim.event_type == "STATE_CHECKPOINTED"
+    assert prim.integrity_hash == orphan.integrity_hash
+    assert prim.content_hash == orphan.integrity_hash
+    # The record-only primitive takes the next sequence number, so the stream
+    # stays contiguous and the chain still verifies end to end.
+    assert [p.sequence for p in primitives] == list(range(1, len(primitives) + 1))
+    assert verify_export(primitives) is True
+
+
+def test_verify_export_rejects_a_broken_prev_hash_link() -> None:
+    """A primitive whose ``prev_hash`` disagrees with the preceding primitive's
+    ``content_hash`` fails verification (#1989): the link is the whole point of
+    the chain, and a receiver must see the break rather than a clean stream."""
+    with SQLiteStorage(":memory:") as store:
+        _make_run(store)
+        primitives = export_evidence(store, "run_1")
+    assert verify_export(primitives) is True
+    tampered = [p.model_dump() for p in primitives]
+    tampered[1]["prev_hash"] = "f" * 64
+    assert verify_export(tampered) is False
+
+
+def test_verify_export_rejects_a_recomputed_hash_mismatch() -> None:
+    """When ``stable_hash(signature_inputs)`` disagrees with the recorded
+    ``content_hash`` the stream is tampered (#1989): the recomputation is the
+    receiver's check that the exported hash came from the exported content."""
+    with SQLiteStorage(":memory:") as store:
+        _make_run(store)
+        primitives = export_evidence(store, "run_1")
+    assert verify_export(primitives) is True
+    tampered = [p.model_dump() for p in primitives]
+    tampered[2]["signature_inputs"] = {"tampered": True}
+    assert stable_hash({"tampered": True}) != tampered[2]["content_hash"]
+    assert verify_export(tampered) is False
+    # The same check catches a content_hash that no longer matches the inputs.
+    retitled = [p.model_dump() for p in primitives]
+    retitled[2]["content_hash"] = "0" * 64
+    assert verify_export(retitled) is False
+
+
+def test_verify_export_treats_unhashable_signature_inputs_as_broken() -> None:
+    """A signature input ``stable_hash`` cannot process (a set has no stable
+    order) makes the stream unverifiable, not the verifier (#1989): the
+    recompute is wrapped so a raise becomes a False instead of a crash."""
+    with SQLiteStorage(":memory:") as store:
+        _make_run(store)
+        primitives = export_evidence(store, "run_1")
+    assert verify_export(primitives) is True
+    tampered = [p.model_dump() for p in primitives]
+    tampered[2]["signature_inputs"] = {"unhashable": {1, 2, 3}}
+    with pytest.raises(TypeError):
+        stable_hash(tampered[2]["signature_inputs"])
+    assert verify_export(tampered) is False

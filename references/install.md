@@ -16,7 +16,7 @@ Deep install and dependency material. The [README Quick Start](../README.md#quic
 
 ## Install levels
 
-The core library has **one** runtime dependency (`pydantic>=2.7`). Everything else is an optional extra (see `pyproject.toml:30` and `pyproject.toml:32-87`).
+The core library has **one** runtime dependency (`pydantic>=2.7`). Everything else is an optional extra (see `pyproject.toml:30` and `pyproject.toml:32-88`).
 
 ```bash
 # Contributors (recommended): everything needed to run tests, lint, type-check
@@ -26,7 +26,7 @@ uv pip install -e ".[dev]"
 uv pip install -e .
 
 # Composable extras
-uv pip install -e ".[mcp]"           # MCP server (13 stdio tools), requires mcp>=2.0
+uv pip install -e ".[mcp]"           # MCP server (20 stdio tools), requires mcp>=2.0
 uv pip install -e ".[otel]"          # OpenTelemetry bridge, API + SDK >=1.20
 uv pip install -e ".[browser]"       # BrowserAdapter, Playwright (run playwright install chromium separately)
 uv pip install -e ".[kubernetes]"    # KubernetesAdapter, Kubernetes client; kubectl and a cluster remain external
@@ -48,18 +48,18 @@ Combine freely: `[dev]` already includes `mcp`, `langgraph`, `langchain`, `opena
 | Package | Where declared | Purpose | Required? |
 |:--|:--|:--|:--|
 | `pydantic>=2.7` | `pyproject.toml:30` (core `dependencies`) | Immutable models, hash-chained events | **Yes, always** |
-| `mcp>=2.0` | `pyproject.toml:58` (`[mcp]`), also in `[dev]` | MCP server (`continuum-mcp`) stdio transport | Only for MCP server (also pulled transitively by `openai-agents`) |
-| `opentelemetry-api>=1.20` | `pyproject.toml:69` (`[otel]`) | Span-processor bridge (`continuum.otel`) | Only for OTel directly; may appear transitively via instrumentation |
-| `opentelemetry-sdk>=1.20` | `pyproject.toml:69` (`[otel]`) | SDK span processor used by the OTel bridge | Only for OTel directly |
-| `playwright>=1.40` | `pyproject.toml:61` (`[browser]`) | Browser automation through `BrowserAdapter`; install Chromium separately | Only for `BrowserAdapter` |
-| `kubernetes>=29` | `pyproject.toml:65` (`[kubernetes]`) | Kubernetes availability check for `KubernetesAdapter`; `kubectl` and a configured cluster remain external | Only for `KubernetesAdapter` |
-| `langgraph>=0.2` | `pyproject.toml:72` (`[langgraph]`) | LangGraph adapter | Only for LangGraph (also pulled transitively by `langchain`) |
-| `openai-agents>=0.2` | `pyproject.toml:75` (`[openai]`) | OpenAI Agents SDK adapter | Only for OpenAI |
-| `langchain>=0.3` | `pyproject.toml:78` (`[langchain]`) | LangChain adapter | Only for LangChain |
-| `cryptography>=45.0` | `pyproject.toml:83` (`[attest]`), also in `[dev]` | Ed25519 event-chain attestation | Only for `continuum attest` |
-| `spiffe>=0.3.0` | `pyproject.toml:86` (`[spiffe]`) | SPIFFE Workload API client (py-spiffe) for binding workload identities to attestations (issue #745) | Only for SPIFFE Workload API use in `continuum attest`, `continuum attest-verify`, and `continuum resume` (`--spiffe`, `--workload-provider spiffe`, or the default provider); without it those checks fail closed |
-| `psycopg>=3.2` | `pyproject.toml:89` (`[postgres]`) | PostgreSQL storage backend | Only for Postgres |
-| **Dev / test tooling** (all in `pyproject.toml:33-50` `[dev]`) | | | Only for contributors |
+| `mcp>=2.0` | `pyproject.toml:59` (`[mcp]`), also in `[dev]` | MCP server (`continuum-mcp`) stdio transport | Only for MCP server (also pulled transitively by `openai-agents`) |
+| `opentelemetry-api>=1.20` | `pyproject.toml:70` (`[otel]`) | Span-processor bridge (`continuum.otel`) | Only for OTel directly; may appear transitively via instrumentation |
+| `opentelemetry-sdk>=1.20` | `pyproject.toml:70` (`[otel]`) | SDK span processor used by the OTel bridge | Only for OTel directly |
+| `playwright>=1.40` | `pyproject.toml:62` (`[browser]`) | Browser automation through `BrowserAdapter`; install Chromium separately | Only for `BrowserAdapter` |
+| `kubernetes>=29` | `pyproject.toml:66` (`[kubernetes]`) | Kubernetes availability check for `KubernetesAdapter`; `kubectl` and a configured cluster remain external | Only for `KubernetesAdapter` |
+| `langgraph>=0.2` | `pyproject.toml:73` (`[langgraph]`) | LangGraph adapter | Only for LangGraph (also pulled transitively by `langchain`) |
+| `openai-agents>=0.2` | `pyproject.toml:76` (`[openai]`) | OpenAI Agents SDK adapter | Only for OpenAI |
+| `langchain>=0.3` | `pyproject.toml:79` (`[langchain]`) | LangChain adapter | Only for LangChain |
+| `cryptography>=45.0` | `pyproject.toml:84` (`[attest]`), also in `[dev]` | Ed25519 event-chain attestation | Only for `continuum attest` |
+| `spiffe>=0.3.0` | `pyproject.toml:87` (`[spiffe]`) | SPIFFE Workload API client (py-spiffe) for binding workload identities to attestations (issue #745) | Only for SPIFFE Workload API use in `continuum attest`, `continuum attest-verify`, and `continuum resume` (`--spiffe`, `--workload-provider spiffe`, or the default provider); without it those checks fail closed |
+| `psycopg>=3.2` | `pyproject.toml:90` (`[postgres]`) | PostgreSQL storage backend | Only for Postgres |
+| **Dev / test tooling** (all in `pyproject.toml:33-51` `[dev]`) | | | Only for contributors |
 | `pytest>=8.0`, `pytest-cov>=5.0`, `pytest-asyncio>=0.23` |  | Test runner + coverage + async MCP tests | Dev |
 | `hypothesis>=6.0` |  | Property-based tests (hashing, models) | Dev |
 | `ruff==0.17.3` |  | Lint + format (CI enforces `ruff check` + `ruff format --check`) | Dev |
@@ -80,14 +80,14 @@ docker compose up -d --wait
 # 2. Point the contract tests at it and run with the postgres extra
 # Wait for the healthcheck (pg_isready) if --wait is not available on your Compose version:
 # until docker compose exec postgres pg_isready -U continuum -d continuum_test; do sleep 1; done
-export CONTINUUM_TEST_POSTGRES_DSN=postgresql://continuum:continuum@localhost:5432/continuum_test
+export CONTINUUM_TEST_POSTGRES_DSN=postgresql://continuum:continuum@localhost:5842/continuum_test
 uv run --extra dev --extra postgres pytest tests/test_storage_postgres.py tests/test_action_index.py -q
 ```
 
 Notes:
 
-- `compose.yaml` uses `postgres:16`, `POSTGRES_USER=continuum`, `POSTGRES_PASSWORD=continuum`, `POSTGRES_DB=continuum_test`, and host port `127.0.0.1:5432` bound to localhost, matching `.github/workflows/ci.yml`. The documented `CONTINUUM_TEST_POSTGRES_DSN` variable is exactly what `tests/test_storage_postgres.py` reads via `os.environ.get("CONTINUUM_TEST_POSTGRES_DSN")`.
-- Any Postgres 16 works, the compose file is just the shortest path. Manual equivalent: `docker run -d -p 127.0.0.1:5432:5432 -e POSTGRES_USER=continuum -e POSTGRES_PASSWORD=continuum -e POSTGRES_DB=continuum_test postgres:16`.
+- `compose.yaml` uses `postgres:16`, `POSTGRES_USER=continuum`, `POSTGRES_PASSWORD=continuum`, `POSTGRES_DB=continuum_test`, and host port `127.0.0.1:5842` bound to localhost, matching `.github/workflows/ci.yml`. The documented `CONTINUUM_TEST_POSTGRES_DSN` variable is exactly what `tests/test_storage_postgres.py` reads via `os.environ.get("CONTINUUM_TEST_POSTGRES_DSN")`.
+- Any Postgres 16 works, the compose file is just the shortest path. Manual equivalent: `docker run -d -p 127.0.0.1:5842:5842 -e POSTGRES_USER=continuum -e POSTGRES_PASSWORD=continuum -e POSTGRES_DB=continuum_test postgres:16`.
 - Tear down with `docker compose down` (add `-v` to drop the throwaway `pgdata` volume).
 - Compose is not required for any other workflow. All core tests run on the bundled SQLite store with no Docker.
 
@@ -104,7 +104,7 @@ continuum-mcp --help             # needs [mcp] or [dev]
 # powershell -ExecutionPolicy Bypass -File .\try-it.ps1
 # powershell -ExecutionPolicy Bypass -File .\try-it.ps1 cli --help
 
-# Full test suite (~4400 tests; exact skips vary by environment)
+# Full test suite (~5842 tests; exact skips vary by environment)
 pytest -q                        # or: ./try-it.sh test
 pytest --no-cov --tb=short -q    # faster, no coverage
 pytest tests/test_events.py -v   # single file

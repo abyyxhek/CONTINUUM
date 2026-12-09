@@ -31,6 +31,7 @@ continuum --json <command>                    # machine-readable output
 | `validate <run_id>` | Check state against the current environment. |
 | `resume [run_id]` | Assess and describe how the run may resume. Omit `run_id` to resume the most recently active run. Prints the run's `goal` so you know what to continue. |
 | `confirm <run_id>` | Confirm a human-approved recovery step. |
+| `review <run_id>` | Inspect, approve, or revoke deferred confirmations and immediate blockers in the review queue. |
 | `complete <run_id>` | Close a run as done. Mutates storage. |
 | `budget <run_id>` | Retry-budget usage per action type. |
 | `tree <run_id> [--limit <n>]` | Show a parent run and its children. `--limit` shows only the newest `n` children. |
@@ -39,6 +40,7 @@ continuum --json <command>                    # machine-readable output
 | `conformance --url <endpoint> [--token <tok>] [--confirm-token <tok>]` | Run wire protocol conformance test suite against HTTP endpoint. |
 | `checkpoint <run_id>` | Force a state checkpoint. |
 | `observe` | Record one observed tool completion. Mutates storage. |
+| `import-risks <run_id> [--file <stream>]` | Ingest a newline-delimited risk-signal stream from a monitoring feed (SNAGLINE sidecar, webhook stream, watchdog). Fail-open: torn lines, binary garbage and malformed unicode are counted and dropped without aborting the import or touching the run's transaction. Mutates storage. |
 | `gateway` | Run the enforcing HTTP proxy for registered upstreams. Mutates storage. |
 | `briefing [--run-id <id>] [--raw-summary]` | Session-start context, curated by provenance: verified contract facts and system-derived lessons before agent-authored summaries, stale items quarantined with reasons. Read-only; `--raw-summary` is the diagnostic path to the verbatim agent summary (#742). |
 | `gate` | Decide whether a tool call may proceed (pre-tool-use hook). Read-only. |
@@ -299,7 +301,7 @@ What gets baked:
   project root, resolved), because the host's spawn cwd is neither documented
   nor guaranteed to be the project root.
 - **`env`**: names the host's client in the mutating-tools allowlist, so the
-  registration exposes all thirteen tools rather than the three read-only ones.
+  registration exposes all fourteen tools rather than the three read-only ones.
 
 Before writing anything, the `mcp` SDK extra is verified by spawning a probe
 subprocess; when it is missing, install prints

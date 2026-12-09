@@ -94,7 +94,7 @@ uv pip install "continuum-agent[mcp] @ git+https://github.com/Cyrax321/CONTINUUM
 ```bash
 continuum --help                 # CLI 入口
 continuum-mcp --help             # MCP 服务器入口（需要 [mcp] 或 [dev]）
-pytest -q                        # 最小环境中约 4400 个收集，约 4,100 个通过，约 0 个跳过（具体数量因环境而异）
+pytest -q                        # 最小环境中约 5842 个收集，约 5,842 个通过，约 0 个跳过（具体数量因环境而异）
 ruff check src/ tests/ examples/ && ruff format --check src/ tests/ examples/
 mypy src/continuum               # CI 强制的三扇门禁
 ```
@@ -193,7 +193,7 @@ python demo-run/generate_crash_visual.py
 | 框架适配器 | 通用 Python、OpenAI Agents SDK、LangGraph 和 LangChain 集成 |
 | 安全规划循环 | 双信号观测验证将高风险分支提升至 REQUIRES_REVIEW |
 | 周期性重验证 | 按计划重新检查环境，在一个周期内捕获运行中漂移 |
-| 防篡改日志 | 哈希链事件日志（57 种事件类型）带完整性验证 |
+| 防篡改日志 | 哈希链事件日志（60 种事件类型）带完整性验证 |
 | 强制门控 | 未声明的副作用调用在触发前被拒绝，拒绝信息会教授声明协议 |
 | 观测钩子 | 编码 CLI 写入的每个文件都会成为摘要验证的证据，位于模型控制之外 |
 | 会话简报 | 全新会话在开始时确定性地学习运行状态，包括上一会话的推理摘要 |
@@ -401,7 +401,7 @@ Schema v6。SQLite 为主，Postgres 经 CI 验证。单一日志，多重投影
 
 | 表 | 用途 |
 |:--|:--|
-| `events` | 哈希链仅追加日志（57 种事件类型） |
+| `events` | 哈希链仅追加日志（60 种事件类型） |
 | `runs` | Run 元数据，带 `parent_run_id` 用于多智能体 |
 | `versions` | 每个检查点的 SemanticState 快照 |
 | `checkpoints` | 带 `RECOVERY` 锚点的密封检查点记录 |
@@ -411,7 +411,7 @@ Schema v6。SQLite 为主，Postgres 经 CI 验证。单一日志，多重投影
 
 ### 模块映射，一库多面
 
-CONTINUUM 是一个库（`src/continuum`，153 个模块）加上大型测试套件（242 个测试文件，约 4400 个测试）。所有模块追加并重放同一个哈希链事件日志：
+CONTINUUM 是一个库（`src/continuum`，159 个模块）加上大型测试套件（292 个测试文件，约 5842 个测试）。所有模块追加并重放同一个哈希链事件日志：
 
 | 模块 | 职责 |
 |:--|:--|
@@ -433,7 +433,7 @@ CONTINUUM 是一个库（`src/continuum`，153 个模块）加上大型测试套
 | `mcp/` | 12 个 stdio 工具加上鉴权 `authz.py` token 鉴权、allowlist、确认 token |
 | `serve/` | Sidecar stdio JSON 线路 + HTTP `CONTINUUM_SERVE_TOKEN` |
 | `dashboard/` | Web 仪表板 `app.py` `hitl.py` 带 HITL 按钮确认、对账和完成，前缀信任建议，钉扎 |
-| `cli/` | 56 个 argparse 命令，退出码即裁决，`runs、start、inspect、resume、verify、health、tree、benchmark、attest、dashboard` |
+| `cli/` | 58 个 argparse 命令，退出码即裁决，`runs、start、inspect、resume、verify、health、tree、benchmark、attest、review、dashboard` |
 | `otel.py` | OpenTelemetry 跨度处理器桥 |
 | `benchmark/` | CONTINUUM-Bench  harness，5 个崩溃场景 + 参数漂移 + 14 场景恢复套件 |
 

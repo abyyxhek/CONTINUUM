@@ -429,3 +429,209 @@ def test_memory_renderers_reject_a_colon_in_a_formatted_non_string() -> None:
 
     with pytest.raises(GatewayConfigError, match=r"must not contain ':'"):
         render_gateway_key("mem:{store_id}:{tenant}:{record_key}", payload)
+
+
+def test_forensic_lookup_and_join_degraded_arms(
+    tmp_path: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """forensic_lookup and forensic_join_across_runs degrade gracefully on malformed entries."""
+    from types import SimpleNamespace
+
+    from continuum.actions.ledger import ActionLedger, forensic_join_across_runs
+    from continuum.events import EventType
+    from continuum.models import Origin, Run
+    from continuum.storage.sqlite import SQLiteStorage
+
+    db_path = str(tmp_path / "forensic.db")
+    with SQLiteStorage(db_path) as store:
+        for rid in ("run_good", "run_fail"):
+            store.create_run(Run(run_id=rid, goal="forensic"))
+            store.append_event(rid, EventType.RUN_STARTED, {"goal": "forensic"})
+
+        # Valid action whose rendered_key doesn't contain "secret_needle" but arguments do
+        ledger = ActionLedger(store, "run_good")
+        ledger.claim("mem_write", {"note": "secret_needle_arg"}, key="mem:opaque:key1")
+
+        # 1. Unhashable PERCEPTION_OBSERVED payload + invalid Action payload in run_good
+        store.append_event(
+            "run_good",
+            EventType.PERCEPTION_OBSERVED,
+            {"observation": "unhashable"},
+            source=Origin.DETERMINISTIC,
+        )
+        store.append_event(
+            "run_good",
+            EventType.ACTION_RECORDED,
+            {"key": "bad_action_key", "action": {"not_a_valid": "action"}},
+            source=Origin.EXTERNAL_AGENT,
+        )
+
+        hits = ledger.forensic_lookup("secret_needle_arg")
+        assert len(hits) == 1
+        assert hits[0]["observation_event"] is None
+
+        # Cross-run join with one failing run
+        ledger_fail = ActionLedger(store, "run_fail")
+        ledger_fail.claim("mem_write", {"note": "other"}, key="mem:opaque:key2")
+
+        orig_read_all = store.read_all_events
+
+        def _read_all_flaky(run_id: str) -> list[object]:
+            if run_id == "run_fail":
+                raise RuntimeError("corrupt run")
+            return orig_read_all(run_id)
+
+        monkeypatch.setattr(store, "read_all_events", _read_all_flaky)
+        join_hits = forensic_join_across_runs(store, "secret_needle_arg")
+        assert len(join_hits) == 1
+        assert join_hits[0]["run_id"] == "run_good"
+
+        # When read_all_events raises on the observation-index pass, forensic_lookup still answers
+        calls = {"n": 0}
+
+        def _obs_pass_boom(run_id: str) -> list[object]:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("boom")
+            return orig_read_all(run_id)
+
+        monkeypatch.setattr(store, "read_all_events", _obs_pass_boom)
+        degraded_hits = ledger.forensic_lookup("secret_needle_arg")
+        assert len(degraded_hits) == 1
+        assert degraded_hits[0]["observation_event"] is None
+
+        # _authority_for_action shapes
+        assert (
+            ledger._authority_for_action(
+                SimpleNamespace(arguments={"approval_id": "  appr-42  "})  # type: ignore[arg-type]
+            )
+            == "appr-42"
+        )
+        assert (
+            ledger._authority_for_action(
+                SimpleNamespace(arguments={"token": 12345})  # type: ignore[arg-type]
+            )
+            is None
+        )
+        assert (
+            ledger._authority_for_action(
+                SimpleNamespace(arguments=["not", "a", "mapping"])  # type: ignore[arg-type]
+            )
+            is None
+        )
+        assert (
+            ledger._authority_for_action(
+                SimpleNamespace(arguments=None)  # type: ignore[arg-type]
+            )
+            is None
+        )
+
+
+def test_forensic_scan_skips_unhashable_and_unreadable_rows(
+    tmp_path: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The scan's skip arms are reachable, and the real ones are taken (#2100).
+
+    Both forensic loops import ``stable_hash`` locally from
+    ``continuum.security.hashing`` at call time, so the unhashable-observation
+    arm is exercised by patching that module (not ``continuum.actions.ledger``).
+    This test drives the remaining skip arms the scan documents: the raw-key
+    fallback, the arguments fallback that raises on a non-mapping action, and an
+    action that matches the needle but fails ``Action.model_validate``.
+
+    The point of each arm is that one unreadable row must not cost the caller
+    the readable ones, so every case asserts the surviving hit is still returned.
+    """
+    import continuum.security.hashing as hashing
+    from continuum.actions.ledger import ActionLedger, forensic_join_across_runs
+    from continuum.events import EventType
+    from continuum.models import Action, ActionStatus, Origin, Run
+    from continuum.storage.sqlite import SQLiteStorage
+
+    db_path = str(tmp_path / "forensic_arms.db")
+    with SQLiteStorage(db_path) as store:
+        store.create_run(Run(run_id="run_arms", goal="forensic arms"))
+        store.append_event("run_arms", EventType.RUN_STARTED, {"goal": "forensic arms"})
+
+        # 1. A PERCEPTION_OBSERVED payload the hash refuses: skipped from the index.
+        store.append_event(
+            "run_arms",
+            EventType.PERCEPTION_OBSERVED,
+            {"observation": "unhashable"},
+            source=Origin.DETERMINISTIC,
+        )
+
+        # Digest computed before patching, so a working hash would index this
+        # observation; the scan must skip it and leave the linked hits without
+        # an observation_event.
+        original_hash = hashing.stable_hash
+        unhashable_digest = original_hash({"observation": "unhashable"})
+
+        valid_action = Action(
+            run_id="run_arms",
+            action_type="mem_write",
+            arguments={"note": "unrelated"},
+            status=ActionStatus.COMPLETED,
+            origin_digest=unhashable_digest,
+        ).model_dump(mode="json")
+
+        # 2. Only the raw stored key carries the needle, so the rendered_key
+        #    check misses and the raw-key fallback has to find it.
+        store.append_event(
+            "run_arms",
+            EventType.ACTION_RECORDED,
+            {"rendered_key": "hashed:abc", "key": "mem:needle_key", "action": valid_action},
+            source=Origin.EXTERNAL_AGENT,
+        )
+
+        # 3. A non-mapping action makes the arguments fallback raise.
+        store.append_event(
+            "run_arms",
+            EventType.ACTION_RECORDED,
+            {"rendered_key": "hashed:xyz", "action": "not-a-dict"},
+            source=Origin.EXTERNAL_AGENT,
+        )
+
+        # 4. Matches the needle, then fails Action validation: skipped, not fatal.
+        store.append_event(
+            "run_arms",
+            EventType.ACTION_RECORDED,
+            {"rendered_key": "needle_bad", "action": {"not_a_valid": "action"}},
+            source=Origin.EXTERNAL_AGENT,
+        )
+
+        raised_for: list[dict[str, object]] = []
+
+        def _flaky_hash(obj: object) -> str:
+            if isinstance(obj, dict) and obj.get("observation") == "unhashable":
+                raised_for.append(dict(obj))
+                raise TypeError("unhashable observation")
+            return original_hash(obj)
+
+        # 5. A readable hit on the rendered key. The join has no raw-key
+        #    fallback, so this is the row it is expected to find.
+        store.append_event(
+            "run_arms",
+            EventType.ACTION_RECORDED,
+            {"rendered_key": "needle_ok", "action": valid_action},
+            source=Origin.EXTERNAL_AGENT,
+        )
+
+        monkeypatch.setattr(hashing, "stable_hash", _flaky_hash)
+
+        ledger = ActionLedger(store, "run_arms")
+        hits = ledger.forensic_lookup("needle")
+        assert [hit["rendered_key"] for hit in hits] == ["hashed:abc", "needle_ok"]
+        assert all(hit["observation_event"] is None for hit in hits)
+        assert any(
+            hit["origin_digest"] == unhashable_digest and hit["observation_event"] is None
+            for hit in hits
+        )
+        assert len(raised_for) == 1
+
+        join_hits = forensic_join_across_runs(store, "needle")
+        assert [hit["rendered_key"] for hit in join_hits] == ["needle_ok"]
+        assert join_hits[0]["run_id"] == "run_arms"
+        assert join_hits[0]["observation_event"] is None
+        assert len(raised_for) == 2
+        assert all(entry.get("observation") == "unhashable" for entry in raised_for)

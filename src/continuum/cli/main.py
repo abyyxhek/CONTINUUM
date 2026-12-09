@@ -30,7 +30,7 @@ import re
 import sqlite3
 import stat
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -60,6 +60,7 @@ from continuum.gate import (
     GateConfigError,
     collect_consumed_authorities,
     load_gate_config,
+    load_second_model_config,
 )
 from continuum.gate import (
     decide as gate_decide,
@@ -256,9 +257,9 @@ def _liveness_advisory(
 def _liveness_text(advisory: dict[str, Any]) -> str:
     """Render advisory as human text, never affects exit code."""
     try:
-        from continuum.recovery.health import advisory_text
+        from continuum.recovery.render import render_liveness_advisory
 
-        return advisory_text(advisory)
+        return render_liveness_advisory(advisory, style="cli")
     except Exception:
         breached = advisory.get("breached")
         silence = advisory.get("silence_seconds")
@@ -424,8 +425,6 @@ def cmd_record_plan(args: argparse.Namespace, storage: Storage, out: Any, err: A
             data = json.loads(text)
             if isinstance(data, dict) and "units" in data:
                 raw_units = data["units"]
-                if not plan_id and isinstance(data.get("plan_id"), str):
-                    plan_id = data["plan_id"]
             elif isinstance(data, list):
                 raw_units = data
             else:
@@ -839,7 +838,22 @@ def cmd_provenance(args: argparse.Namespace, storage: Storage, out: Any, err: An
     if getattr(args, "dot", False):
         from continuum.provenance.graph import to_dot
 
-        dot = to_dot(graph)
+        # DOT paging follows the same display-only bounds as the text
+        # listing (issue #597): refuse limit < 1 / offset < 0 the same way,
+        # and let to_dot slice the page in sequence order.
+        page = _page_bounds(
+            len(graph.nodes),
+            getattr(args, "limit", None),
+            getattr(args, "offset", None) or 0,
+            err,
+        )
+        if page is None:
+            return ExitCode.ERROR
+        dot = to_dot(
+            graph,
+            limit=getattr(args, "limit", None),
+            offset=getattr(args, "offset", None) or 0,
+        )
         if getattr(args, "json", False):
             _emit({"run_id": args.run_id, "dot": dot}, "", as_json=True, stream=out)
         else:
@@ -963,11 +977,51 @@ def cmd_impact(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -
 
 
 def cmd_diff(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> int:
-    """Show the semantic diff between two stored state versions of one run.
+    """Show the semantic diff between two state versions or checkpoints (issue #2169).
 
-    Read-only: both versions are read as stored, never re-projected, so the diff
-    reports what was actually persisted at each point.
+    Read-only: state versions are read as stored, and ``--checkpoint`` compares
+    two checkpoints (or one checkpoint against the live run state) along with a
+    read-only rewind impact assessment.
     """
+    checkpoints = getattr(args, "checkpoints", None)
+    if checkpoints:
+        from continuum.checkpoint.diff import compare_checkpoints, render_checkpoint_diff
+        from continuum.checkpoint.rewind import RewindError
+
+        if len(checkpoints) > 2:
+            raise ValueError("--checkpoint accepts at most two checkpoints (from [to])")
+        run_id = args.run_id
+        if not run_id:
+            try:
+                cp = storage.get_checkpoint(checkpoints[0])
+                run_id = cp.run_id
+            except CheckpointNotFound as exc:
+                active = storage.get_active_run()
+                if active is None:
+                    raise ValueError(
+                        "run_id is required when checkpoint is not a full checkpoint_id and no active run exists"
+                    ) from exc
+                run_id = active.run_id
+        from_cp = checkpoints[0]
+        to_cp = checkpoints[1] if len(checkpoints) == 2 else None
+        try:
+            cp_diff = compare_checkpoints(storage, run_id, from_cp, to_cp)
+        except RewindError as exc:
+            print(f"error: {exc}", file=err)
+            return ExitCode.NOT_FOUND
+        _emit(
+            cp_diff.to_dict(),
+            render_checkpoint_diff(cp_diff),
+            as_json=args.json,
+            stream=out,
+            palette=getattr(args, "_palette", None),
+        )
+        return ExitCode.OK
+
+    if not args.run_id:
+        raise ValueError("run_id is required when comparing state versions")
+    if args.from_version is None or args.to_version is None:
+        raise ValueError("specify from_version and to_version, or pass --checkpoint <id1> [<id2>]")
     before = storage.get_version(args.run_id, args.from_version)
     after = storage.get_version(args.run_id, args.to_version)
     diff = diff_states(before, after)
@@ -982,36 +1036,10 @@ def cmd_diff(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> 
 
 
 def _human_steps(decision: Any, run_id: str) -> list[str]:
-    """Executable next steps for this decision, derived from live config.
+    """Executable next steps for this decision, derived from live config."""
+    from continuum.recovery.render import human_steps_for_decision
 
-    Read-only: the reconciler registry and gate config are inspected, never
-    executed. Absent files simply mean fewer shortcuts to suggest. A
-    malformed registry is not: it is an operator mistake that should reach
-    `main`'s `ValueError` handler rather than degrade to an empty registry
-    with no signal something is wrong (issue #1062).
-    """
-    from continuum.gate import DEFAULT_GATE_CONFIG_PATH
-    from continuum.reconcilers import (
-        DEFAULT_RECONCILERS_PATH,
-        ReconcilerConfigError,
-        load_reconcilers,
-    )
-    from continuum.recovery.guidance import human_steps_for
-
-    try:
-        probes = load_reconcilers(Path(DEFAULT_RECONCILERS_PATH))
-        probed: list[str] = list(probes)
-    except ReconcilerConfigError:
-        raise
-    except Exception:
-        probed = []
-    gate_configured = Path(DEFAULT_GATE_CONFIG_PATH).exists()
-    return human_steps_for(
-        decision,
-        run_id=run_id,
-        probed_types=probed,
-        gate_configured=gate_configured,
-    )
+    return human_steps_for_decision(decision, run_id, strict_config=True)
 
 
 def _constraint_pins_block(decision: Any) -> dict[str, Any]:
@@ -1040,19 +1068,10 @@ def _constraint_pins_text(block: dict[str, Any]) -> str | None:
     Uses the [!!] marker so the TTY colouriser can highlight it, while
     piped output stays byte-identical modulo colour codes.
     """
-    flagged = block.get("flagged", [])
-    pins = block.get("pins", {})
-    if not flagged:
-        return None
-    lines = ["CONSTRAINT PINS: flagged pins require attention"]
-    for pin_id in sorted(flagged):
-        info = pins.get(pin_id, {}) if isinstance(pins, dict) else {}
-        status = info.get("status", "unknown")
-        prefix = info.get("sha256_prefix", "????????")
-        flag = info.get("flag")
-        suffix = f" -- {flag}" if flag else ""
-        lines.append(f"  [!!] {pin_id}:{prefix} {status}{suffix}")
-    return "\n".join(lines)
+    from continuum.recovery.render import render_constraint_pins
+
+    rendered = render_constraint_pins(block, style="cli")
+    return rendered or None
 
 
 def _precondition_refusal_text(rationale: dict[str, Any], run_id: str) -> str:
@@ -1254,11 +1273,14 @@ def cmd_watch(args: argparse.Namespace, storage: Storage, out: Any, err: Any) ->
         "breached": breached,
         "liveness": advisory,
     }
-    text = (
-        _liveness_text(advisory)
-        if breached
-        else f"Liveness ok for {run_id}: {advisory.get('silence_seconds')}"
-    )
+    if breached:
+        text = _liveness_text(advisory)
+    else:
+        silence = advisory.get("silence_seconds")
+        if silence is None:
+            text = f"Liveness ok for {run_id}: no events yet, no silence to evaluate."
+        else:
+            text = f"Liveness ok for {run_id}: {silence:.1f}s"
     if breached and on_breach == "webhook" and webhook_url:
         from continuum.recovery.notify import post_webhook
 
@@ -1337,15 +1359,33 @@ def cmd_health(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -
     except Exception:
         trajectory_payload = None
         trajectory_text = ""
+    # Reviewer fatigue (issue #1411): advisory only, same rule as the score
+    # above. A warning here never gates a resume, because blocking a fast
+    # approval would deadlock the emergency operation that needed it; the
+    # warning is what an operator reads, and the evidence stays in the log.
+    fatigue_payload = None
+    fatigue_text = ""
+    try:
+        from continuum.recovery.fatigue import advisory_text, fatigue_advisory
+
+        fatigue_payload = fatigue_advisory(storage, run_id)
+        rendered_fatigue = advisory_text(fatigue_payload)
+        if rendered_fatigue:
+            fatigue_text = "\n" + rendered_fatigue
+    except Exception as exc:
+        fatigue_payload = {"status": "unavailable", "error": str(exc)}
+        fatigue_text = f"\nReviewer fatigue: unavailable ({exc})."
     payload = {"run_id": run_id, "advisory": advisory}
     if trajectory_payload is not None:
         payload["trajectory_report"] = trajectory_payload
+    if fatigue_payload is not None:
+        payload["reviewer_fatigue"] = fatigue_payload
     _emit(
         payload,
         f"trust_score: {advisory['trust_score']} "
         f"(role={advisory['breakdown']['role']} "
         f"goal={advisory['breakdown']['goal']} "
-        f"evidence={advisory['breakdown']['evidence']})" + trajectory_text,
+        f"evidence={advisory['breakdown']['evidence']})" + trajectory_text + fatigue_text,
         as_json=args.json,
         stream=out,
         palette=getattr(args, "_palette", None),
@@ -1893,6 +1933,145 @@ def cmd_confirm(args: argparse.Namespace, storage: Storage, out: Any, err: Any) 
     return exit_code_for(decision.mode)
 
 
+def cmd_review(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> int:
+    """Deferred review queue and priority batching for confirmations (issue #1410).
+
+    Lists ranked pending reviews, bulk-approves low-risk parked items,
+    or clears individual review items.
+    """
+    from continuum.recovery.escalation import load_escalation_policy
+    from continuum.recovery.review_queue import ReviewQueue
+
+    storage.get_run(args.run_id)  # raises RunNotFound -> ExitCode.NOT_FOUND
+
+    policy_path = Path(args.policy) if getattr(args, "policy", None) else None
+    policy = load_escalation_policy(policy_path)
+    queue = ReviewQueue(storage, policy=policy)
+
+    approve_id = getattr(args, "approve", None)
+    revoke_id = getattr(args, "revoke", None)
+    approve_low_risk = getattr(args, "approve_low_risk", False)
+    reviewer = getattr(args, "reviewer", None) or "operator"
+    reason = getattr(args, "reason", None)
+
+    action_count = sum(bool(x) for x in (approve_id, revoke_id, approve_low_risk))
+    if action_count > 1:
+        print("error: --approve, --revoke, and --approve-low-risk are mutually exclusive", file=err)
+        return ExitCode.ERROR
+
+    if revoke_id:
+        item = queue.get_item(args.run_id, revoke_id)
+        if item is None:
+            print(f"error: review item {revoke_id!r} not found for run {args.run_id!r}", file=err)
+            return ExitCode.NOT_FOUND
+        if item.status == "revoked":
+            print(
+                f"error: review item {revoke_id!r} is already revoked for run {args.run_id!r}",
+                file=err,
+            )
+            return ExitCode.ERROR
+        revoked = queue.revoke(args.run_id, revoke_id, revoker=reviewer, reason=reason)
+        payload = {
+            "run_id": args.run_id,
+            "review_id": revoke_id,
+            "status": "revoked",
+            "revoked_by": reviewer,
+            "reason": reason or "revoked via review queue",
+            "item": revoked.to_dict(),
+        }
+        text = f"Revoked review item '{revoke_id}' for run '{args.run_id}' (reviewer: {reviewer})."
+        _emit(payload, text, as_json=args.json, stream=out, palette=getattr(args, "_palette", None))
+        return ExitCode.OK
+
+    if approve_id:
+        item = queue.get_item(args.run_id, approve_id)
+        if item is None:
+            print(f"error: review item {approve_id!r} not found for run {args.run_id!r}", file=err)
+            return ExitCode.NOT_FOUND
+        if not item.is_pending:
+            print(
+                f"error: review item {approve_id!r} is already {item.status}, "
+                f"nothing to approve for run {args.run_id!r}",
+                file=err,
+            )
+            return ExitCode.ERROR
+        approved = queue.approve(args.run_id, approve_id, reviewer=reviewer)
+        payload = {
+            "run_id": args.run_id,
+            "review_id": approve_id,
+            "status": "approved",
+            "approved_by": reviewer,
+            "item": approved.to_dict(),
+        }
+        text = (
+            f"Approved review item '{approve_id}' for run '{args.run_id}' (reviewer: {reviewer})."
+        )
+        _emit(payload, text, as_json=args.json, stream=out, palette=getattr(args, "_palette", None))
+        return ExitCode.OK
+
+    if approve_low_risk:
+        threshold = getattr(args, "threshold", None)
+        effective_threshold = (
+            threshold if threshold is not None else float(policy.get("blast_radius_threshold", 0.8))
+        )
+        approved_items = queue.approve_low_risk(args.run_id, max_risk=threshold, reviewer=reviewer)
+        payload = {
+            "run_id": args.run_id,
+            "approved_count": len(approved_items),
+            "threshold": effective_threshold,
+            "items": [it.to_dict() for it in approved_items],
+        }
+        if approved_items:
+            ids_str = ", ".join(it.review_id for it in approved_items)
+            text = (
+                f"Approved {len(approved_items)} low-risk review items for run '{args.run_id}' "
+                f"(threshold <= {effective_threshold:.2f}): {ids_str}"
+            )
+        else:
+            text = (
+                f"No pending low-risk review items to approve for run '{args.run_id}' "
+                f"(threshold <= {effective_threshold:.2f})."
+            )
+        _emit(payload, text, as_json=args.json, stream=out, palette=getattr(args, "_palette", None))
+        return ExitCode.OK
+
+    # Default: display ranked table of pending reviews with risk scores
+    pending = queue.list_pending(args.run_id)
+    payload = {
+        "run_id": args.run_id,
+        "pending_count": len(pending),
+        "immediate_count": sum(1 for it in pending if it.immediate),
+        "parked_count": sum(1 for it in pending if not it.immediate),
+        "items": [it.to_dict() for it in pending],
+    }
+
+    if not pending:
+        text = f"No pending reviews for run '{args.run_id}'."
+    else:
+        lines = [
+            f"Pending reviews for run '{args.run_id}' ({len(pending)} item{'s' if len(pending) != 1 else ''}):",
+            "",
+            f"{'ID':<36} {'ACTION':<15} {'RISK':<6} {'TYPE':<10} {'DEPTH':<6} {'STATUS':<8} {'CREATED'}",
+            f"{'-' * 36} {'-' * 15} {'-' * 6} {'-' * 10} {'-' * 6} {'-' * 8} {'-' * 20}",
+        ]
+        for it in pending:
+            item_type = "immediate" if it.immediate else "parked"
+            created_str = (
+                it.created_at.strftime("%Y-%m-%d %H:%M:%S")
+                if isinstance(it.created_at, datetime)
+                else str(it.created_at)[:19]
+            )
+            disp_id = it.review_id
+            lines.append(
+                f"{disp_id:<36} {it.action_type:<15} {it.risk_score:<6.2f} {item_type:<10} "
+                f"{it.dependency_depth:<6} {it.status:<8} {created_str}"
+            )
+        text = "\n".join(lines)
+
+    _emit(payload, text, as_json=args.json, stream=out, palette=getattr(args, "_palette", None))
+    return ExitCode.OK
+
+
 def cmd_budget(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> int:
     """Report retry-budget usage per action type (issue #240), per
     authorization (issue #413), and per dependency (issue #1460). Read-only."""
@@ -2238,12 +2417,17 @@ def cmd_compact(args: argparse.Namespace, storage: Storage, out: Any, err: Any) 
 def cmd_complete(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> int:
     """Close a run as done, from the keyboard (the maintainer's escape hatch).
 
-    Found missing during live testing: MCP-driven runs close via
-    RUN_COMPLETED events from adapters, but there was no way to finish a run
-    from the CLI, so finished work kept surfacing as the active run and
-    hijacked every fresh session's resume. This appends REVIEW_CONFIRMED
-    plus RUN_COMPLETED (both Origin.HUMAN, so they clear self-certification
-    gates) and flips the run row to COMPLETED.
+    Appends REVIEW_CONFIRMED plus RUN_COMPLETED (both Origin.HUMAN, so they
+    clear self-certification gates). The RUN_COMPLETED append also flips the
+    run row to COMPLETED in the same transaction
+    (``SQLiteStorage._complete_run``), and the resume pointer is unlinked only
+    after that transaction commits. The clear is a filesystem unlink, not a
+    statement in the transaction, and it is idempotent, so a close that fails
+    to commit cannot have taken the still-active run's banner down with it.
+    Either way a closed run stops being ``get_active_run``'s answer and
+    stops hijacking fresh sessions' resume banner no matter who appended it -
+    the CLI, the dashboard button, the TUI, or the ``continuum_complete_run``
+    MCP tool an agent uses to close its own run.
     """
     run = storage.get_run(args.run_id)  # raises RunNotFound -> NOT_FOUND
     if run.status is RunStatus.COMPLETED:
@@ -2267,10 +2451,10 @@ def cmd_complete(args: argparse.Namespace, storage: Storage, out: Any, err: Any)
     # button (issue #1153): one helper, so the three surfaces cannot drift
     # apart and a run closed from any of them stops hijacking the next
     # session's resume.
-    updated = close_run(storage, args.run_id, closed_by="cli", summary=args.summary or "")
+    completed = close_run(storage, args.run_id, closed_by="cli", summary=args.summary or "")
     payload = {
         "run_id": args.run_id,
-        "status": updated.status.value,
+        "status": completed.status.value,
         "summary": args.summary or "",
     }
     _emit(
@@ -2863,6 +3047,108 @@ def cmd_evidence_chain(args: argparse.Namespace, storage: Storage, out: Any, err
     return ExitCode.OK
 
 
+def cmd_import_risks(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> int:
+    """Ingest a newline-delimited risk-signal stream, fail-open (issue #1425).
+
+    Reads a SNAGLINE stream -- one JSON risk record per line -- and appends each
+    record that parses as a ``RISK_OBSERVED`` event. A monitoring feed is an
+    external witness, not a gatekeeper: torn lines, binary garbage and records
+    the schema refuses are counted and dropped without aborting the import, and
+    without ever touching the run's transaction, so a sick feed cannot degrade
+    the run it is reporting on.
+
+    The stream comes from ``--file`` or stdin, and the batch cap keeps a feed
+    faster than the fold from growing memory without bound. Corruption never
+    costs the exit code: a pipeline pulling a risk stream in the background
+    stays green while the drops are surfaced in the summary. Only operator
+    mistakes -- a missing file, a run that does not exist -- are exit codes.
+    """
+    from continuum.recovery.risk import DEFAULT_RISK_BATCH_LIMIT, ingest_risk_stream
+
+    # A stream for a run that does not exist has nowhere to go: the events would
+    # land on an event log with no RUN_STARTED, and every projecting surface for
+    # that run would then refuse it. The sidecar endpoint refuses the same call
+    # for the same reason.
+    storage.get_run(args.run_id)
+
+    if args.file is not None:
+        path = Path(args.file)
+        if not path.is_file():
+            raise FileNotFoundError(str(path))
+        stream: Iterator[Any] = _record_lines(path)
+    else:
+        stream = _stdin_lines(sys.stdin)
+
+    # ``--limit 0`` lifts the cap rather than refusing every record: an operator
+    # replaying an archived stream knows the batch is bounded by the file itself.
+    raw_limit = args.limit
+    if raw_limit is not None and raw_limit < 0:
+        print(f"--limit must be non-negative (got {raw_limit})", file=err)
+        return 1
+    if raw_limit is None:
+        limit: int | None = DEFAULT_RISK_BATCH_LIMIT
+    elif raw_limit == 0:
+        limit = None
+    else:
+        limit = raw_limit
+
+    summary = ingest_risk_stream(storage, args.run_id, stream, limit=limit)
+
+    accepted = int(summary["accepted"])
+    dropped = int(summary["dropped"])
+    skipped = int(summary["skipped"])
+    _emit(
+        summary,
+        (
+            f"Imported {accepted} risk signal(s) into {args.run_id}"
+            f" ({dropped} dropped, {skipped} blank)"
+            + ("; batch capped, more records remain" if summary["truncated"] else "")
+        ),
+        as_json=args.json,
+        stream=out,
+        palette=getattr(args, "_palette", None),
+    )
+    if dropped:
+        by_reason = summary["dropped_by_reason"]
+        breakdown = ", ".join(f"{k}={v}" for k, v in sorted(by_reason.items())) or "unclassified"
+        print(
+            f"warning: dropped {dropped} of {accepted + dropped} risk record(s): {breakdown}",
+            file=err,
+        )
+        for sample in summary["dropped_samples"]:
+            print(f"  {sample['reason']}: {sample['message']}", file=err)
+    return ExitCode.OK
+
+
+def _record_lines(path: Path) -> Iterator[bytes]:
+    """Yield a file's lines as bytes, so a bad byte kills its own line only.
+
+    Decoding the whole file at once lets one undecodable byte anywhere in a
+    million-line stream take the entire import down with it; decoding per line
+    keeps the failure local to the record that caused it, which is the whole
+    point of importing a feed fail-open (issue #1425).
+    """
+    with path.open("rb") as handle:
+        yield from handle
+
+
+def _stdin_lines(stdin: Any) -> Iterator[Any]:
+    """Yield stdin's lines lazily, as bytes when the binary view exists.
+
+    The binary view is what makes an undecodable byte a per-record problem: a
+    text-mode stdin decodes during iteration, so one bad byte takes the whole
+    loop down with it, while bytes let :func:`_decode_record` blame the line it
+    came from. Real stdin has ``.buffer``; a stream without it (a test double,
+    a redirected file) is iterated as text instead, and its lines take the same
+    path one level up.
+    """
+    buffer = getattr(stdin, "buffer", None)
+    if buffer is not None:
+        yield from buffer
+        return
+    yield from stdin
+
+
 def cmd_briefing(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> int:
     """Session-start context injection (no CLAUDE.md required).
 
@@ -2887,8 +3173,13 @@ def cmd_briefing(args: argparse.Namespace, storage: Storage, out: Any, err: Any)
         and getattr(args, "hook_event_name", "SessionStart") == "SessionStart"
         and not resume_path.exists()
     ):
-        # Silent when no interrupted run, as required for token floor.
-        return ExitCode.OK
+        try:
+            interactive = sys.stdin.isatty()
+        except Exception:
+            interactive = False
+        if not interactive:
+            # Silent when no interrupted run, as required for token floor.
+            return ExitCode.OK
 
     # The file was written on the last checkpoint. Read it once and validate
     # the run it names before anything is surfaced: a stale file must not
@@ -4330,6 +4621,7 @@ def cmd_gate(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> 
     config_path = Path(args.config) if args.config else Path(DEFAULT_GATE_CONFIG_PATH)
     try:
         config = load_gate_config(config_path)
+        second_model = load_second_model_config(config_path)
     except GateConfigError as exc:
         print(f"gate: {exc}; denying until it is fixed", file=err)
         return 2
@@ -4359,6 +4651,8 @@ def cmd_gate(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> 
     history = storage.read_all_events(run_id) if run_id is not None else []
     actions_by_key = fold_action_events(history)
     consumed = collect_consumed_authorities(history)
+    raw_reasoning = raw.get("reasoning") or raw.get("primary_reasoning")
+    primary_reasoning = str(raw_reasoning) if raw_reasoning is not None else None
     decision = gate_decide(
         config,
         tool_name,
@@ -4366,11 +4660,30 @@ def cmd_gate(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> 
         run_id=run_id or "",
         actions_by_key=actions_by_key,
         consumed_authorities=consumed,
+        second_model=second_model,
+        primary_reasoning=primary_reasoning,
     )
+    consensus_payload = decision.consensus.to_dict() if decision.consensus is not None else None
     if decision.allow:
+        text_msg = f"[ok] allow: {decision.reason}"
+        if decision.consensus is not None:
+            text_msg += (
+                f" [consensus: {decision.consensus.status}"
+                + (
+                    f" fallback={decision.consensus.fallback_applied}"
+                    if decision.consensus.fallback_applied
+                    else ""
+                )
+                + f" conf={decision.consensus.confidence:.2f}]"
+            )
         _emit(
-            {"allow": True, "reason": decision.reason, "tool": tool_name},
-            f"[ok] allow: {decision.reason}",
+            {
+                "allow": True,
+                "reason": decision.reason,
+                "tool": tool_name,
+                **({"consensus": consensus_payload} if consensus_payload is not None else {}),
+            },
+            text_msg,
             as_json=args.json,
             stream=out,
             palette=getattr(args, "_palette", None),
@@ -4380,7 +4693,12 @@ def cmd_gate(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> 
     # the actionable reason must live there; stdout keeps the machine view.
     print(f"[!!] deny: {decision.reason}", file=err)
     _emit(
-        {"allow": False, "reason": decision.reason, "tool": tool_name},
+        {
+            "allow": False,
+            "reason": decision.reason,
+            "tool": tool_name,
+            **({"consensus": consensus_payload} if consensus_payload is not None else {}),
+        },
         "",
         as_json=args.json,
         stream=out,
@@ -4736,7 +5054,7 @@ def cmd_forget(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -
     """
     tenant = getattr(args, "tenant", None)
     if not tenant or not str(tenant).strip():
-        print("error: --tenant is required and must be non-empty", file=out)
+        print("error: --tenant is required and must be non-empty", file=err)
         return ExitCode.ERROR
     tenant = str(tenant).strip()
     reason = getattr(args, "reason", "") or ""
@@ -4763,7 +5081,7 @@ def cmd_forget(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -
         try:
             storage.get_run(run_filter)
         except Exception as exc:
-            print(f"error: {exc}", file=out)
+            print(f"error: {exc}", file=err)
             return ExitCode.NOT_FOUND
     hits = storage.enumerate_tenant_memory(tenant, run_id=run_filter)
     record_keys = {hit["record_key"] for hit in hits}
@@ -4803,7 +5121,7 @@ def cmd_forget(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -
             try:
                 storage.get_run(target_run_id)
             except Exception as exc:
-                print(f"error: target run {target_run_id!r} not found: {exc}", file=out)
+                print(f"error: target run {target_run_id!r} not found: {exc}", file=err)
                 return ExitCode.NOT_FOUND
             # Hashes are kept, plaintext record_keys are in the tombstone payload
             # but the historical chain retains hashes, so verify() stays intact.
@@ -4854,10 +5172,59 @@ def cmd_contract(args: argparse.Namespace, storage: Storage, out: Any, err: Any)
 
 
 def cmd_replay(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> int:
-    """Re-derive state from events and confirm it matches the stored version."""
+    """Re-derive state from events or simulate a recovery repair plan (--plan/--from-resume)."""
+    run_id = getattr(args, "run_id", None) or getattr(args, "run_id_flag", None)
+    plan_arg = getattr(args, "plan", None)
+    from_resume = bool(getattr(args, "from_resume", False))
+
+    if plan_arg and from_resume:
+        print("error: pass either --plan or --from-resume, not both", file=err)
+        return ExitCode.ERROR
+
+    if not run_id:
+        if from_resume or plan_arg:
+            active = storage.get_active_run()
+            if active is not None:
+                run_id = active.run_id
+        if not run_id:
+            print("error: replay requires a run_id (positional or --run-id)", file=err)
+            return ExitCode.ERROR
+
     # Check existence first: otherwise a typo'd name reports "never recorded
     # RUN_STARTED", which diagnoses the wrong problem entirely.
-    storage.get_run(args.run_id)
+    storage.get_run(run_id)
+
+    if plan_arg or from_resume:
+        from continuum.recovery.simulate import load_repair_plan, simulate_recovery
+
+        if plan_arg:
+            try:
+                loaded_plan, overrides = load_repair_plan(Path(plan_arg))
+            except (FileNotFoundError, ValueError) as exc:
+                print(f"error: {exc}", file=err)
+                return ExitCode.ERROR
+        else:
+            loaded_plan, overrides = None, {}
+
+        outcome = simulate_recovery(
+            storage,
+            run_id,
+            plan=loaded_plan,
+            plan_overrides=overrides,
+            current_environment=_environment(args, run_id),
+            expected_model=getattr(args, "model", None),
+            strict_unknown=not getattr(args, "tolerate_unknown", False),
+        )
+        _emit(
+            outcome.to_dict(),
+            outcome.render(),
+            as_json=args.json,
+            stream=out,
+            palette=getattr(args, "_palette", None),
+        )
+        return ExitCode.OK if outcome.would_resume else exit_code_for(outcome.post_mode)
+
+    args.run_id = run_id
     # The window covers the run's full history, archived prefix included, so a
     # compacted run windows the same as one that was never compacted (issue
     # #1172). Compaction archives RUN_STARTED, and reading only the live tail
@@ -5608,7 +5975,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     prov_parser = with_run(add("provenance", cmd_provenance, "Show provenance DAG. Read-only."))
     prov_parser.add_argument(
-        "--dot", action="store_true", help="emit Graphviz DOT with per-node Origin color"
+        "--dot",
+        action="store_true",
+        help="emit Graphviz DOT with per-node Origin color; --limit/--offset page the nodes",
     )
     prov_parser.add_argument(
         "--limit",
@@ -5637,9 +6006,30 @@ def build_parser() -> argparse.ArgumentParser:
     events.add_argument("--after", type=int, default=0, help="list events with sequence > N.")
     events.add_argument("--upto", type=int, default=None, help="list events with sequence <= N.")
 
-    diff = with_run(add("diff", cmd_diff, "Compare two state versions."))
-    diff.add_argument("from_version", type=int, help="state version to compare from.")
-    diff.add_argument("to_version", type=int, help="state version to compare to.")
+    diff = add("diff", cmd_diff, "Compare two state versions or checkpoints.")
+    diff.add_argument(
+        "run_id",
+        nargs="?",
+        default=None,
+        help="the run to operate on (optional with --checkpoint <full-id>).",
+    )
+    diff.add_argument(
+        "from_version", nargs="?", type=int, default=None, help="state version to compare from."
+    )
+    diff.add_argument(
+        "to_version", nargs="?", type=int, default=None, help="state version to compare to."
+    )
+    diff.add_argument(
+        "--checkpoint",
+        dest="checkpoints",
+        nargs="+",
+        metavar="CP",
+        default=None,
+        help=(
+            "compare checkpoint(s): pass <id1> <id2> to compare two checkpoints, "
+            "or <id1> alone to compare against the live run state."
+        ),
+    )
 
     validate = with_env(with_run(add("validate", cmd_validate, "Validate state. Read-only.")))
     validate.add_argument("--model", help="model that will run the resumed agent.")
@@ -5757,6 +6147,53 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["goal", "progress", "pin", "constraints"],
         default=None,
         help="confirm only these components (default: goal and progress).",
+    )
+
+    review = with_run(
+        add(
+            "review",
+            cmd_review,
+            "Deferred review queue and priority batching for confirmations.",
+        )
+    )
+    review.add_argument(
+        "--approve",
+        metavar="REVIEW_ID",
+        default=None,
+        help="approve an individual review item by id.",
+    )
+    review.add_argument(
+        "--revoke",
+        metavar="REVIEW_ID",
+        default=None,
+        help="revoke a review item by id.",
+    )
+    review.add_argument(
+        "--reason",
+        default=None,
+        help="reason for revoking a review item.",
+    )
+    review.add_argument(
+        "--approve-low-risk",
+        action="store_true",
+        dest="approve_low_risk",
+        help="bulk-approve all pending items at or below the risk threshold.",
+    )
+    review.add_argument(
+        "--threshold",
+        type=float,
+        default=None,
+        help="maximum risk score for --approve-low-risk (default: blast radius threshold).",
+    )
+    review.add_argument(
+        "--reviewer",
+        default="operator",
+        help="reviewer identity to record on approval (default: operator).",
+    )
+    review.add_argument(
+        "--policy",
+        default=None,
+        help="path to escalation policy file (default: .continuum/escalation.json).",
     )
 
     complete = with_run(add("complete", cmd_complete, "Close a run as done. Mutates storage."))
@@ -6095,6 +6532,25 @@ def build_parser() -> argparse.ArgumentParser:
         help=argparse.SUPPRESS,
     )
 
+    import_risks = with_run(
+        add(
+            "import-risks",
+            cmd_import_risks,
+            "Ingest a newline-delimited risk-signal stream. Mutates storage.",
+        )
+    )
+    import_risks.add_argument(
+        "--file",
+        default=None,
+        help="JSONL stream to read (default: stdin).",
+    )
+    import_risks.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="cap on records read from the batch (default: 10000; 0 for no cap).",
+    )
+
     gateway_cmd = add(
         "gateway",
         cmd_gateway,
@@ -6301,8 +6757,36 @@ def build_parser() -> argparse.ArgumentParser:
     with_run(add("actions", cmd_actions, "List external side effects."))
     with_env(with_run(add("show-contract", cmd_contract, "Print the recovery contract.")))
 
-    replay = with_run(add("replay", cmd_replay, "Re-derive state from events."))
+    replay = with_env(
+        add(
+            "replay",
+            cmd_replay,
+            "Re-derive state from events, or simulate a recovery repair plan.",
+        )
+    )
+    replay.add_argument("run_id", nargs="?", default=None, help="target run identifier.")
+    replay.add_argument(
+        "--run-id",
+        dest="run_id_flag",
+        default=None,
+        help="target run identifier (alternative to positional run_id).",
+    )
     replay.add_argument("--upto", type=int, default=None, help="replay events with sequence <= N.")
+    replay.add_argument(
+        "--plan",
+        default=None,
+        help="simulate executing a repair plan JSON file in a read-only sandbox.",
+    )
+    replay.add_argument(
+        "--from-resume",
+        action="store_true",
+        help="simulate the repair plan produced by `resume` for this run.",
+    )
+    replay.add_argument(
+        "--tolerate-unknown",
+        action="store_true",
+        help="downgrade unknown side effects from human gate to WAIT during simulation.",
+    )
 
     with_run(
         add(
@@ -6632,7 +7116,12 @@ def main(
     if args.command == "briefing" and not getattr(args, "run_id", None):
         hook_name = getattr(args, "hook_event_name", "SessionStart")
         if hook_name == "SessionStart" and not Path(".continuum/resume.json").exists():
-            return ExitCode.OK
+            try:
+                interactive = sys.stdin.isatty()
+            except Exception:
+                interactive = False
+            if not interactive:
+                return ExitCode.OK
 
     try:
         storage = open_storage(args.db)

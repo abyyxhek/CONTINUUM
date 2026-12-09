@@ -116,3 +116,31 @@ def test_a_chain_built_from_a_projected_run_tracks_real_progress() -> None:
     assert chain.current is not None
     assert chain.current.progress.completed == 3
     assert chain.verify()
+
+
+# --- verify() guards on the version and link fields (#2197) ---------------- #
+#
+# The existing tamper test only edits the stored state (the fingerprint arm);
+# the version-number and prev-fingerprint arms below were still untested.
+
+
+def test_verify_detects_a_tampered_version_number() -> None:
+    chain = VersionChain("run_1")
+    chain.commit(make_state())
+    chain.commit(make_state(progress=Progress(completed=1)))
+    assert chain.verify()
+
+    tampered = chain._entries[1].model_copy(update={"version": 99})
+    chain._entries[1] = tampered
+    assert not chain.verify()
+
+
+def test_verify_detects_a_tampered_previous_fingerprint() -> None:
+    chain = VersionChain("run_1")
+    chain.commit(make_state())
+    chain.commit(make_state(progress=Progress(completed=1)))
+    assert chain.verify()
+
+    tampered = chain._entries[1].model_copy(update={"prev_fingerprint": "deadbeef"})
+    chain._entries[1] = tampered
+    assert not chain.verify()

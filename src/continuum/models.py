@@ -19,22 +19,19 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, ClassVar, Literal
 
+import pydantic
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from continuum.security.hashing import make_id, stable_hash
 
 #: The recovery-contract compatibility version this build speaks (issue #764).
-#:
-#: It names the field set a sealed contract's integrity hash covers, and it is
-#: carried on every contract so a verifier can pick the right digest input
-#: without guessing. See ``continuum.recovery.contract`` for the version table
-#: and the forward/backward compatibility rules. Bump it only when a field
-#: changes whether it is hash-covered, never for a content change.
+#: Names the field set an integrity hash covers so verifiers pick digest inputs
+#: without guessing. Bump only when a field changes whether it is hash-covered.
 CONTRACT_VERSION = 1
 
 __all__ = [
@@ -51,6 +48,8 @@ __all__ = [
     "utcnow",
     "DecisionPayload",
     "ActionRecordPayload",
+    "EvidencePayload",
+    "FindingPayload",
     "Goal",
     "PlanStep",
     "Progress",
@@ -396,6 +395,37 @@ class DecisionPayload(BaseModel):
         return value
 
 
+class EvidencePayload(BaseModel):
+    """Payload for EVIDENCE_ADDED (issue #597).
+
+    ``caused_by`` records the event ids that caused this evidence item
+    (for example a derived artefact caused by the observation it was
+    computed from). Optional, at most 32 ids of 1-128 chars each, defaults
+    to [] for backward compat. Unknown ids are refused by the writer
+    (ValueError). Same contract as DecisionPayload.caused_by.
+    """
+
+    model_config = Frozen
+
+    evidence_id: str = Field(default_factory=lambda: make_id("evidence"))
+    summary: str = ""
+    source: str | None = None
+    checksum: str | None = None
+    caused_by: list[str] = Field(default_factory=list)
+
+    @field_validator("caused_by")
+    @classmethod
+    def _validate_caused_by(cls, value: list[str]) -> list[str]:
+        if len(value) > 32:
+            raise ValueError("caused_by must contain at most 32 ids")
+        for item in value:
+            if not isinstance(item, str):
+                raise ValueError("caused_by entries must be strings")
+            if not 1 <= len(item) <= 128:
+                raise ValueError("caused_by entries must be 1-128 chars")
+        return value
+
+
 class Evidence(BaseModel):
     """Verifiable artifact or source data supporting findings and decisions."""
 
@@ -408,6 +438,44 @@ class Evidence(BaseModel):
     status: StateStatus = StateStatus.VALID
     added_at: datetime = Field(default_factory=utcnow)
     provenance: Provenance = Field(default_factory=Provenance)
+
+
+class FindingPayload(BaseModel):
+    """Payload for FINDING_ADDED (issues #551, #597).
+
+    ``caused_by`` records the event ids that caused this finding, so a
+    finding derived from evidence links back to it. Optional, at most 32
+    ids of 1-128 chars each, defaults to [] for backward compat. Unknown
+    ids are refused by the writer (ValueError). Same contract as
+    DecisionPayload.caused_by.
+    """
+
+    model_config = Frozen
+
+    finding_id: str = Field(default_factory=lambda: make_id("finding"))
+    claim: str
+    evidence: list[str] = Field(default_factory=list)
+    confidence: float = 1.0
+    caused_by: list[str] = Field(default_factory=list)
+
+    @field_validator("confidence")
+    @classmethod
+    def _confidence_unit(cls, v: float) -> float:
+        if not 0.0 <= v <= 1.0:
+            raise ValueError("confidence must be within [0, 1]")
+        return v
+
+    @field_validator("caused_by")
+    @classmethod
+    def _validate_caused_by(cls, value: list[str]) -> list[str]:
+        if len(value) > 32:
+            raise ValueError("caused_by must contain at most 32 ids")
+        for item in value:
+            if not isinstance(item, str):
+                raise ValueError("caused_by entries must be strings")
+            if not 1 <= len(item) <= 128:
+                raise ValueError("caused_by entries must be 1-128 chars")
+        return value
 
 
 class Finding(BaseModel):
@@ -456,6 +524,17 @@ class Approval(BaseModel):
     granted_by: str | None = None
     expires_at: datetime | None = None
     reason: str | None = None
+    #: Parked for deferred review (issue #1410). Defaults to False because
+    #: every approval written before the review queue existed is unparked.
+    parked: bool = False
+
+    @pydantic.model_serializer(mode="wrap")
+    def _omit_default_parked(self, handler: Callable[[Any], dict[str, Any]]) -> dict[str, Any]:
+        """Keep ``parked`` out of serialised body while False for hash stability."""
+        data = dict(handler(self))
+        if not self.parked:
+            data.pop("parked", None)
+        return data
 
 
 class ExternalDependency(BaseModel):
@@ -473,16 +552,11 @@ class ExternalDependency(BaseModel):
     provenance: Provenance = Field(default_factory=Provenance)
 
 
-# --------------------------------------------------------------------------- #
 # Constraint pins (issues #391, #416)
-# --------------------------------------------------------------------------- #
 
 #: A constraint id is a machine label, never prose: 1 to 128 characters from
-#: ASCII letters, digits and ``.`` ``_`` ``:`` ``-``. The tight charset and
-#: bound are deliberate. Hashing exists so the constraint text is never
-#: stored, which leaves the id as the only free-text-shaped field on the
-#: event; restricting it to labels keeps that field unusable as a side
-#: channel for the very text the hash replaces.
+#: ASCII letters, digits and ``.`` ``_`` ``:`` ``-``. Hashing keeps the text out
+#: of the event; the id label cannot be used as a side channel.
 _CONSTRAINT_ID_PATTERN = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 
 #: Digests are recorded exactly as hashlib produces them: 64 lowercase hex
@@ -723,6 +797,14 @@ class AuthorityReconciled(BaseModel):
     Records the probe's verdict about whether a previously consumed authority
     is still valid on the external system. The event is hash-chained and
     never deduplicates, so the audit trail preserves every probe result.
+    ``probed_at`` is when the probe ran, as an ISO-8601 UTC string, and
+    ``probed_payload`` is the consumption context the probe was handed
+    (issue #647): it links the verdict to the AUTHORITY_CONSUMED row that
+    spent the authority, and that link survives even after the consumption
+    row compacts out of the live tail. Both fields are optional and may be
+    absent on payloads written before #2084 began recording them; the model
+    still validates every AUTHORITY_RECONCILED event the writer has ever
+    appended.
     """
 
     model_config = Frozen
@@ -731,6 +813,7 @@ class AuthorityReconciled(BaseModel):
     valid: bool | None = None
     reason: str = Field(default="")
     probed_at: str = Field(default="")
+    probed_payload: dict[str, Any] | None = None
 
     @field_validator("authority_id")
     @classmethod
@@ -871,9 +954,7 @@ class TrajectoryReport(BaseModel):
         return self.report_id == self.legacy_digest(run_id)[: len(self.report_id)]
 
 
-# --------------------------------------------------------------------------- #
 # Risk observation (issue #303, #1421)
-# --------------------------------------------------------------------------- #
 
 #: Bounds on a monitor's diagnostic detail. Monitors vary wildly in what they
 #: report, so the field is free-form but bounded, the same trade every other
@@ -1279,9 +1360,7 @@ class SemanticState(BaseModel):
         return frozenset(cited - known)
 
 
-# --------------------------------------------------------------------------- #
 # Action ledger
-# --------------------------------------------------------------------------- #
 
 
 class ConsumedInputs(BaseModel):
@@ -1625,8 +1704,9 @@ class RecoveryContract(BaseModel):
     evidence: list[str] = Field(default_factory=list)
     reason: str = ""
     #: File observations recorded by host hooks (#210) after the latest
-    #: checkpoint, disk-checked at assess time (#208). Informational only:
-    #: never affects the recovery decision. Newest first; a trailing row with
+    #: checkpoint, disk-checked at assess time (#208). A ``changed`` or
+    #: ``missing`` row moves the verdict to ``REPAIR_AND_RESUME`` (issue #208);
+    #: ``verified`` rows stay inert. Newest first; a trailing row with
     #: ``truncated`` marks omitted older rows when the cap bites.
     post_checkpoint_observations: list[dict[str, Any]] = Field(default_factory=list)
     #: Liveness advisory (issue #302): last append age and breach count, informational only.

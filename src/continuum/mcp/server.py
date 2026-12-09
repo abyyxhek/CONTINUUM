@@ -81,6 +81,7 @@ from continuum.models import (
     EnvResource,
     Origin,
     Run,
+    RunStatus,
     SemanticState,
     UnknownSideEffect,
 )
@@ -242,10 +243,18 @@ def _refusal_reaches_the_caller() -> Iterator[None]:
     from mcp.server.mcpserver.exceptions import ToolError
 
     from continuum.actions.ledger import LedgerError
+    from continuum.checkpoint.rewind import RewindError
 
     try:
         yield
-    except (PermissionError, ValueError, RunNotFound, MalformedRunLog, LedgerError) as exc:
+    except (
+        PermissionError,
+        ValueError,
+        RunNotFound,
+        MalformedRunLog,
+        LedgerError,
+        RewindError,
+    ) as exc:
         raise ToolError(str(exc)) from exc
 
 
@@ -625,6 +634,12 @@ def build_server(
     auth = load_auth() if auth is None else auth
     confirm_auth = load_confirm() if confirm_auth is None else confirm_auth
     _reject_reused_confirmation_secret(auth, confirm_auth)
+    # Loaded once per server and shared by confirm_gate and ReviewQueue:
+    # scoring the same action twice against two reads of the file could classify
+    # it differently if the policy changed between reads (issue #1410 review).
+    from continuum.recovery.escalation import load_escalation_policy
+
+    escalation_policy = load_escalation_policy()
     ctx = ContinuumMCP(database, storage=storage)
     server = MCPServer(
         name="continuum-mcp",
@@ -652,7 +667,12 @@ def build_server(
             "clears it. Until then, treat a recorded progress count as a claim to "
             "sanity-check rather than a verified fact, and say so once instead of "
             "stopping work. This matters most before skipping completed units: "
-            "confirm the work really happened rather than trusting the counter."
+            "confirm the work really happened rather than trusting the counter.\n"
+            "\n"
+            "When the goal is met, call continuum_complete_run. That closes the run "
+            "so it stops surfacing as the active one, but it is not a confirmation: "
+            "it lands no REVIEW_CONFIRMED, so any request_human state stays open for "
+            "a human to clear."
         ),
     )
 
@@ -719,6 +739,31 @@ def build_server(
         @functools.wraps(fn)
         def wrapper(*args: Any, ctx: Context | None = None, **kwargs: Any) -> str:
             caller = caller_name(ctx)
+            action_type = kwargs.get("action_type")
+            scope = kwargs.get("scope")
+            expected_model = kwargs.get("expected_model")
+            if action_type and scope is None and expected_model is None:
+                from continuum.recovery.escalation import evaluate_action_risk
+
+                risk = evaluate_action_risk(action_type, kwargs.get("arguments"), escalation_policy)
+                if not risk.immediate:
+                    # A low-risk action buffers into ReviewQueue instead of
+                    # demanding the operator's confirmation secret. The caller
+                    # is still authenticated and authorized exactly like any
+                    # other mutating call: the shared secret and the allowlist
+                    # both apply (issue #1410 review). Only the confirmation
+                    # secret is waived, because a parked item records a request
+                    # a human still has to grant rather than granting one. The
+                    # risk class is not taken from the caller's label:
+                    # evaluate_action_risk scores the recorded action type
+                    # and arguments against the operator's escalation policy,
+                    # and an unrecognised type falls back to the policy default,
+                    # so a caller cannot talk its way past the threshold by
+                    # naming an unweighted action.
+                    with _refusal_reaches_the_caller():
+                        auth.verify(caller, token_from(ctx))
+                        policy.require(caller, fn.__name__)
+                        return fn(*args, **kwargs)
             # Authenticate before authorizing (CodeRabbit review, PR #206):
             # a caller that cannot present the confirmation secret must not
             # be able to probe the allowlist, or receive its contents in the
@@ -1133,28 +1178,9 @@ def build_server(
         # Executable next steps (issue: actionable guidance). Derived from
         # the plan plus whatever automation this project has registered, so
         # the resuming agent never translates statuses into commands itself.
-        from continuum.gate import DEFAULT_GATE_CONFIG_PATH
-        from continuum.reconcilers import (
-            DEFAULT_RECONCILERS_PATH,
-            ReconcilerConfigError,
-            load_reconcilers,
-        )
-        from continuum.recovery.guidance import human_steps_for, self_report_guidance
+        from continuum.recovery.guidance import self_report_guidance
 
-        try:
-            probed = list(load_reconcilers(Path(DEFAULT_RECONCILERS_PATH)))
-        except ReconcilerConfigError as exc:
-            from mcp.server.mcpserver.exceptions import ToolError
-
-            raise ToolError(str(exc)) from exc
-        except Exception:
-            probed = []
-        human_steps = human_steps_for(
-            decision,
-            run_id=run_id,
-            probed_types=probed,
-            gate_configured=Path(DEFAULT_GATE_CONFIG_PATH).exists(),
-        )
+        human_steps = _human_steps_for(decision, run_id)
         # `next_allowed_action` and the plan name actions by `action_id`, which
         # the settle tools accept only since #367. Carry the ledger key too, so a
         # caller never has to guess which identifier space it is holding.
@@ -1244,8 +1270,53 @@ def build_server(
         run_id: str,
         expected_model: str | None = None,
         scope: list[str] | str | None = None,
+        action_type: str | None = None,
+        arguments: dict[str, Any] | None = None,
+        dependency: str | None = None,
+        dependency_depth: int = 0,
+        batch_id: str | None = None,
     ) -> str:
-        """Record a human confirmation of self-reported state."""
+        """Record a human confirmation or buffer a low-risk action into the review queue."""
+        ctx.storage.get_run(run_id)
+        if action_type is not None:
+            if scope is not None or expected_model is not None:
+                raise ValueError(
+                    "action_type cannot be combined with scope or expected_model: "
+                    "deferred review buffering only enqueues an action request and cannot confirm run state."
+                )
+            from continuum.recovery.review_queue import ReviewQueue
+
+            queue = ReviewQueue(ctx.storage, policy=escalation_policy)
+            item = queue.enqueue(
+                run_id,
+                action_type,
+                arguments=arguments,
+                dependency=dependency,
+                dependency_depth=dependency_depth,
+                batch_id=batch_id,
+                source=AGENT_SOURCE,
+            )
+            if item.parked:
+                return _json(
+                    {
+                        "status": "parked",
+                        "batch_id": item.batch_id or item.review_id,
+                        "review_id": item.review_id,
+                        "actionable": False,
+                        "risk_score": item.risk_score,
+                        "message": "Action buffered in deferred review queue.",
+                    }
+                )
+            return _json(
+                {
+                    "status": "requires_immediate_review",
+                    "review_id": item.review_id,
+                    "actionable": True,
+                    "risk_score": item.risk_score,
+                    "message": "Action exceeds blast radius threshold and requires immediate human confirmation.",
+                }
+            )
+
         # Scope handling (issue #394): normalize to a list of lowercased
         # component names; None or empty means full confirm of both.
         if scope is None:
@@ -1287,6 +1358,77 @@ def build_server(
                 "report": decision.render(),
             }
         )
+
+    # -- completion ------------------------------------------------------- #
+
+    @server.tool(
+        name="continuum_complete_run",
+        description=(
+            "Close a run you have finished. Call this once the goal is met so the "
+            "run stops surfacing as the active one and stops being offered for "
+            "resume on every fresh session. Appends RUN_COMPLETED and flips the "
+            "run to COMPLETED in the same write, clearing the resume pointer.\n\n"
+            "This does NOT confirm your own self-reported state: it lands "
+            "RUN_COMPLETED as an agent-sourced event and emits no "
+            "REVIEW_CONFIRMED, so any self-certification request stays open for a "
+            "human to clear (issue #201). A run already COMPLETED is returned "
+            "unchanged rather than recording a second completion. Mutates the run."
+        ),
+        annotations=mutating,
+    )
+    @guard
+    def continuum_complete_run(run_id: str, summary: str = "") -> str:
+        """Close a run from the agent that finished it."""
+        from continuum.storage import ConcurrentWriteError
+
+        run = ctx.ensure_run(run_id)
+        note: dict[str, Any] = {"closed_by": "agent"}
+        if summary:
+            note["summary"] = summary
+        # The status check and the append must be closed against a concurrent
+        # closer, or two authorized calls can both read an unfinished run and
+        # each record a completion. expected_sequence is the closure: the
+        # second append finds the chain already advanced and raises, so we
+        # re-read the row instead of appending a second RUN_COMPLETED. Bounded,
+        # so a run with an unrelated writer in flight answers rather than spins.
+        for remaining in range(2, -1, -1):
+            if run.status is RunStatus.COMPLETED:
+                return _json(
+                    {
+                        "run_id": run_id,
+                        "status": run.status.value,
+                        "summary": summary,
+                        "already_completed": True,
+                    }
+                )
+            # Agent-sourced on purpose (AGENT_SOURCE, not Origin.HUMAN) and with
+            # no REVIEW_CONFIRMED: an agent may say its work is *done* (a fact
+            # about the world it just finished), but must not vouch for its own
+            # self-reported goal or progress (issue #201). The append flips the
+            # run row and clears the resume pointer itself
+            # (SQLiteStorage._complete_run), so this single write is the whole
+            # close.
+            try:
+                ctx.storage.append_event(
+                    run_id,
+                    EventType.RUN_COMPLETED,
+                    note,
+                    expected_sequence=ctx.storage.last_sequence(run_id),
+                    source=AGENT_SOURCE,
+                )
+            except ConcurrentWriteError:
+                run = ctx.storage.get_run(run_id)
+                if not remaining:
+                    raise
+                continue
+            return _json(
+                {
+                    "run_id": run_id,
+                    "status": ctx.storage.get_run(run_id).status.value,
+                    "summary": summary,
+                }
+            )
+        raise AssertionError("unreachable: the loop either returns or raises")
 
     # -- side effects ----------------------------------------------------- #
 
@@ -1684,6 +1826,478 @@ def build_server(
                     for a in actions
                 ],
                 "unresolved": len(unresolved),
+            }
+        )
+
+    def _human_steps_for(decision: Any, run_id: str) -> list[str]:
+        from continuum.gate import DEFAULT_GATE_CONFIG_PATH
+        from continuum.reconcilers import (
+            DEFAULT_RECONCILERS_PATH,
+            ReconcilerConfigError,
+            load_reconcilers,
+        )
+        from continuum.recovery.guidance import human_steps_for
+
+        try:
+            probed = list(load_reconcilers(Path(DEFAULT_RECONCILERS_PATH)))
+        except ReconcilerConfigError as exc:
+            from mcp.server.mcpserver.exceptions import ToolError
+
+            raise ToolError(str(exc)) from exc
+        except Exception:
+            probed = []
+        return human_steps_for(
+            decision,
+            run_id=run_id,
+            probed_types=probed,
+            gate_configured=Path(DEFAULT_GATE_CONFIG_PATH).exists(),
+        )
+
+    def _lineage_summary(
+        run_id: str,
+        event_type: EventType,
+        edit_type: Any,
+        carry_forward: list[str],
+        *,
+        default_anchor: int = 0,
+    ) -> tuple[dict[str, Any], dict[str, Any], set[str], int, str]:
+        from continuum.recovery.gate import render_preserved_summary
+
+        lineage_payload: dict[str, Any] = {}
+        summary: dict[str, Any] = {}
+        carry_set: set[str] = set(carry_forward)
+        anchor = default_anchor
+        try:
+            events = ctx.storage.read_events(run_id)
+            lineage = [e for e in events if e.type is event_type]
+            if lineage:
+                lineage_payload = dict(lineage[-1].payload)
+                summary = dict(lineage_payload.get("preconditions", {}) or {})
+                carry_set = set(lineage_payload.get("carry_forward", []) or carry_forward)
+                anchor = int(
+                    lineage_payload.get(
+                        "divergence_sequence",
+                        lineage_payload.get("anchor_sequence", default_anchor),
+                    )
+                    or default_anchor
+                )
+        except Exception:
+            pass
+        preserved_line = render_preserved_summary(
+            summary,
+            carry_set,
+            anchor=anchor,
+            edit_type=edit_type,
+        )
+        return lineage_payload, summary, carry_set, anchor, preserved_line
+
+    def _edit_refusal(run_id: str, exc: Any) -> str:
+        rationale = dict(exc.rationale)
+        return _json(
+            {
+                "run_id": run_id,
+                "edit_type": exc.edit_type,
+                "refused": True,
+                "rationale": rationale,
+                "error": str(exc),
+            }
+        )
+
+    @server.tool(
+        name="continuum_assess_recovery",
+        description=(
+            "Assess how a run may recover and return the full RecoveryDecision "
+            "JSON (mode, safe, contract, rationale, plan, and human_steps). "
+            "Equivalent to `continuum validate --json`. Read-only."
+        ),
+        annotations=read_only,
+    )
+    @refusals
+    def continuum_assess_recovery(
+        run_id: str,
+        environment: dict[str, str] | None = None,
+        model: str | None = None,
+        env: dict[str, str] | None = None,
+        expected_model: str | None = None,
+    ) -> str:
+        """Assess recovery readiness for a run."""
+        ctx.storage.get_run(run_id)
+        effective_env = environment if environment is not None else env
+        effective_model = model if model is not None else expected_model
+        decision = ctx.adapter.resume(
+            run_id,
+            current_environment=_environment(run_id, effective_env),
+            expected_model=effective_model,
+        )
+        report = decision.validation.report
+        human_steps = _human_steps_for(decision, run_id)
+        return _json(
+            {
+                "run_id": run_id,
+                "mode": decision.mode.value,
+                "safe": decision.safe,
+                "next_allowed_action": decision.next_allowed_action,
+                "human_steps": human_steps,
+                "rationale": list(decision.rationale),
+                "reason": report.reason,
+                "checkpoint_version": report.checkpoint_version,
+                "plan": [
+                    {
+                        "action": step.action_name,
+                        "kind": step.kind.value,
+                        "target": step.target,
+                        "reason": step.reason,
+                        "requires_human": step.requires_human,
+                    }
+                    for step in decision.plan.steps
+                ],
+                "components": [
+                    {
+                        "component": e.component.value,
+                        "component_id": e.component_id,
+                        "status": e.status.value,
+                        "detail": e.detail,
+                    }
+                    for e in report.statuses
+                ],
+                "environment_changes": [d.render() for d in decision.environment_diff.breaking],
+                "contract": decision.contract.model_dump(mode="json"),
+                "contract_text": render_contract(decision.contract),
+            }
+        )
+
+    @server.tool(
+        name="continuum_recovery_advisory",
+        description=(
+            "Return combined recovery advisories for a run: liveness, prefix trust "
+            "score, reviewer fatigue, and trajectory report. Equivalent to "
+            "`continuum health --json`. Read-only."
+        ),
+        annotations=read_only,
+    )
+    @refusals
+    def continuum_recovery_advisory(run_id: str) -> str:
+        """Return combined health, liveness, fatigue, and trajectory advisories."""
+        from continuum.analysis.prefix_trust import trust_over_prefix
+        from continuum.analysis.trajectory_report import health_maybe_generate_trajectory_report
+        from continuum.recovery.fatigue import fatigue_advisory
+        from continuum.recovery.health import advisory_for_storage
+
+        ctx.storage.get_run(run_id)
+        state = ctx.storage.latest_version(run_id)
+        if state is None:
+            state = project(run_id, ctx.storage.read_all_events(run_id))
+
+        advisory = trust_over_prefix(state)
+        try:
+            liveness = advisory_for_storage(ctx.storage, run_id)
+        except Exception:
+            liveness = {"breached": False, "silence_seconds": None}
+
+        trajectory_payload: dict[str, Any] | None = None
+        try:
+            traj = health_maybe_generate_trajectory_report(ctx.storage, run_id)
+            if traj is not None:
+                trajectory_payload = traj.model_dump(mode="json")
+        except Exception:
+            trajectory_payload = None
+
+        try:
+            fatigue_payload: dict[str, Any] = fatigue_advisory(ctx.storage, run_id)
+        except Exception as exc:
+            fatigue_payload = {"status": "unavailable", "error": str(exc)}
+
+        return _json(
+            {
+                "run_id": run_id,
+                "advisory": advisory,
+                "liveness": liveness,
+                "reviewer_fatigue": fatigue_payload,
+                "trajectory_report": trajectory_payload,
+            }
+        )
+
+    @server.tool(
+        name="continuum_fork",
+        description=(
+            "Create an approved divergent continuation of a run (equivalent to "
+            "`continuum fork --json`). Enforces precondition gates unless "
+            "explicitly carried forward and records RUN_FORKED with Origin.HUMAN."
+        ),
+        annotations=mutating,
+    )
+    @guard
+    def continuum_fork(
+        run_id: str,
+        reason: str,
+        child_run_id: str | None = None,
+        carry_forward: list[str] | None = None,
+    ) -> str:
+        """Fork a run into an approved child run."""
+        from continuum.recovery.fork import approve_fork
+        from continuum.recovery.gate import EditPreconditionError
+
+        ctx.storage.get_run(run_id)
+        carry = list(carry_forward or [])
+        try:
+            child = approve_fork(
+                ctx.storage,
+                run_id,
+                reason=reason,
+                child_run_id=child_run_id,
+                carry_forward=carry,
+            )
+        except EditPreconditionError as exc:
+            return _edit_refusal(run_id, exc)
+
+        lineage_payload, summary, carry_set, _, preserved_line = _lineage_summary(
+            run_id, EventType.RUN_FORKED, "fork", carry
+        )
+        return _json(
+            {
+                "parent": run_id,
+                "child": child.run_id,
+                "child_run_id": child.run_id,
+                "reason": child.metadata["fork_reason"],
+                "preconditions": summary,
+                "carry_forward": sorted(carry_set),
+                "preserved_summary": preserved_line,
+                "lineage_event": lineage_payload,
+            }
+        )
+
+    @server.tool(
+        name="continuum_restore",
+        description=(
+            "Restore a run to an anchor checkpoint or sequence (equivalent to "
+            "`continuum restore --json`). Enforces precondition gates unless "
+            "explicitly carried forward and records RUN_RESTORED with Origin.HUMAN."
+        ),
+        annotations=mutating,
+    )
+    @guard
+    def continuum_restore(
+        run_id: str,
+        reason: str,
+        target: str | None = None,
+        anchor: int | None = None,
+        to_recovery_anchor: bool = False,
+        carry_forward: list[str] | None = None,
+    ) -> str:
+        """Restore a run to a checkpoint target, sequence anchor, or recovery anchor."""
+        from continuum.checkpoint import CheckpointManager
+        from continuum.recovery.gate import EditPreconditionError
+        from continuum.recovery.restore import approve_restore
+
+        ctx.storage.get_run(run_id)
+        carry = list(carry_forward or [])
+        anchor_seq: int | None = anchor
+        if to_recovery_anchor:
+            if target is not None or anchor is not None:
+                raise ValueError("to_recovery_anchor cannot be combined with target or anchor")
+            found = CheckpointManager(ctx.storage).last_recovery_anchor(run_id)
+            if found is None:
+                raise ValueError(f"run {run_id!r} has no recovery anchor")
+            anchor_seq = found.state.source_sequence
+
+        try:
+            result = approve_restore(
+                ctx.storage,
+                run_id,
+                reason=reason,
+                target=target,
+                anchor_sequence=anchor_seq,
+                carry_forward=carry,
+            )
+        except EditPreconditionError as exc:
+            return _edit_refusal(run_id, exc)
+
+        lineage_payload, summary, carry_set, anchor_val, preserved_line = _lineage_summary(
+            run_id,
+            EventType.RUN_RESTORED,
+            "restore",
+            carry,
+            default_anchor=anchor_seq or 0,
+        )
+        return _json(
+            {
+                "run_id": result.run_id,
+                "anchor_sequence": anchor_val,
+                "reason": reason,
+                "preconditions": summary,
+                "carry_forward": sorted(carry_set),
+                "preserved_summary": preserved_line,
+                "lineage_event": lineage_payload,
+            }
+        )
+
+    @server.tool(
+        name="continuum_rewind",
+        description=(
+            "Rewind semantic state and workspace files to a checkpoint (equivalent "
+            "to `continuum rewind --json`). Supports dry_run preview, force, and "
+            "carry_forward precondition overrides."
+        ),
+        annotations=mutating,
+    )
+    @guard
+    def continuum_rewind(
+        run_id: str,
+        to_checkpoint: str,
+        force: bool = False,
+        dry_run: bool = False,
+        carry_forward: list[str] | None = None,
+    ) -> str:
+        """Rewind a run and workspace files to a prior checkpoint."""
+        from continuum.checkpoint.rewind import rewind_to_checkpoint
+        from continuum.recovery.gate import EditPreconditionError
+
+        ctx.storage.get_run(run_id)
+        carry = list(carry_forward or [])
+        try:
+            result = rewind_to_checkpoint(
+                ctx.storage,
+                run_id,
+                to_checkpoint,
+                force=force,
+                dry_run=dry_run,
+                carry_forward=carry,
+            )
+        except EditPreconditionError as exc:
+            return _edit_refusal(run_id, exc)
+
+        if dry_run:
+            return _json(
+                {
+                    "run_id": result.run_id,
+                    "target_checkpoint": result.target_checkpoint.checkpoint_id,
+                    "target_version": result.target_checkpoint.version,
+                    "dry_run": True,
+                    "reverted_files": list(result.reverted_files),
+                    "deleted_files": list(result.deleted_files),
+                    "conflicts": list(result.conflicts),
+                    "unrecoverable": list(result.unrecoverable),
+                    "state_version": result.state_version,
+                }
+            )
+        if result.conflicts or result.unrecoverable:
+            return _json(
+                {
+                    "run_id": result.run_id,
+                    "target_checkpoint": result.target_checkpoint.checkpoint_id,
+                    "target_version": result.target_checkpoint.version,
+                    "conflicts": list(result.conflicts),
+                    "unrecoverable": list(result.unrecoverable),
+                    "reverted_files": list(result.reverted_files),
+                    "deleted_files": list(result.deleted_files),
+                    "refused": True,
+                }
+            )
+        lineage_payload, summary, carry_set, _, preserved_line = _lineage_summary(
+            run_id,
+            EventType.RUN_RESTORED,
+            "restore",
+            carry,
+            default_anchor=result.target_checkpoint.state.source_sequence,
+        )
+        return _json(
+            {
+                "run_id": result.run_id,
+                "target_checkpoint": result.target_checkpoint.checkpoint_id,
+                "target_version": result.target_checkpoint.version,
+                "state_version": result.state_version,
+                "reverted_files": list(result.reverted_files),
+                "deleted_files": list(result.deleted_files),
+                "resume_mode": result.resume_mode,
+                "resume_safe": result.resume_safe,
+                "carry_forward": sorted(carry_set),
+                "preconditions": summary,
+                "preserved_summary": preserved_line,
+                "lineage_event": lineage_payload,
+            }
+        )
+
+    @server.tool(
+        name="continuum_amend",
+        description=(
+            "Amend an event in a run's live log with hash-chain recomputation and "
+            "human attribution (equivalent to `continuum amend --json`). Operations: "
+            "remove, insert, modify."
+        ),
+        annotations=mutating,
+    )
+    @guard
+    def continuum_amend(
+        run_id: str,
+        operation: str,
+        target_event_id: str | None = None,
+        reason: str = "amended via MCP",
+        replacement: dict[str, Any] | None = None,
+        carry_forward: list[str] | None = None,
+    ) -> str:
+        """Apply a controlled event amendment when amendment support is available."""
+        ctx.storage.get_run(run_id)
+        if operation not in ("remove", "insert", "modify"):
+            raise ValueError(
+                f"invalid amendment operation {operation!r}; expected remove, insert, or modify"
+            )
+        try:
+            from continuum.recovery.amend import (  # type: ignore[import-not-found]
+                AmendOperation,
+                AmendRefusalError,
+                amend_run,
+            )
+        except ImportError:
+            return _json(
+                {
+                    "run_id": run_id,
+                    "operation": operation,
+                    "target_event_id": target_event_id,
+                    "amended": False,
+                    "refused": True,
+                    "supported": False,
+                    "error": "event amendment engine (continuum.recovery.amend) is not available in this build",
+                }
+            )
+
+        payload_arg: dict[str, Any] | None = None
+        event_type_arg: str | None = None
+        if replacement is not None:
+            event_type_arg = replacement.get("type")
+            raw_payload = replacement.get("payload")
+            payload_arg = raw_payload if isinstance(raw_payload, dict) else replacement
+
+        try:
+            result = amend_run(
+                ctx.storage,
+                run_id,
+                operation=AmendOperation(operation),
+                reason=reason,
+                event_id=target_event_id,
+                event_type=event_type_arg,
+                payload=payload_arg,
+                source=Origin.HUMAN,
+                carry_forward=carry_forward,
+            )
+        except AmendRefusalError as exc:
+            return _json(
+                {
+                    "run_id": run_id,
+                    "operation": operation,
+                    "target_event_id": target_event_id,
+                    "amended": False,
+                    "refused": True,
+                    "error": str(exc),
+                }
+            )
+        return _json(
+            {
+                "run_id": run_id,
+                "operation": operation,
+                "target_event_id": target_event_id,
+                "amended": True,
+                "anchor": result.anchor,
+                "amended_event_id": result.amended_event_id,
             }
         )
 

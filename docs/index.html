@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>CONTINUUM: Verifiable Semantic Recovery for AI Agents</title>
-  <meta name="description" content="Framework-agnostic semantic recovery layer for long-running AI agents. 13 MCP tools, 56 CLI commands, 4400 tests. Deny-by-default, crash-recovery proven.">
+  <meta name="description" content="Framework-agnostic semantic recovery layer for long-running AI agents. MCP tools, 58 CLI commands, 5842 tests. Deny-by-default, crash-recovery proven.">
   <link rel="stylesheet" href="styles.css">
   <link rel="icon" type="image/png" href="assets/favicon.png">
 </head>
@@ -226,12 +226,12 @@
 
     <!-- Metrics refresh note: TESTS from `pytest --collect-only -q` (README canonical figure), MCP TOOLS from the @server.tool count in src/continuum/mcp/server.py, CLI COMMANDS from len(build_parser() choices). -->
     <div class="bottom-copy bottom-left">
-      <div>4,400 TESTS COLLECTED</div>
+      <div>5,842 TESTS COLLECTED</div>
       <div class="muted">python 3.11, 3.12, 3.13</div>
     </div>
 
     <div class="bottom-copy bottom-right">
-      <div>13 MCP TOOLS</div>
+      <div>MCP TOOLS</div>
       <div class="muted">deny-by-default auth</div>
     </div>
 
@@ -324,7 +324,7 @@
   <section class="agent-recovery-intro">
     <p class="agent-recovery-eyebra">agent recovery</p>
     <h2 class="agent-recovery-title">NO LOST STATE. NO GUESSES. JUST RECOVERY.</h2>
-    <div class="agent-recovery-note">57 event types. 7 recovery modes. 6 checkpoint policies. Every component verified before resume.</div>
+    <div class="agent-recovery-note">60 event types. 7 recovery modes. 6 checkpoint policies. Every component verified before resume.</div>
   </section>
 
   <!-- FEATURES -->
@@ -333,10 +333,10 @@
       <div class="features-header">
         <div class="header-top">
           <span class="header-label">FEATURES</span>
-          <span class="header-pill">&#9679; 57 event types</span>
+          <span class="header-pill">&#9679; 60 event types</span>
         </div>
         <h2 class="header-title">Built for agents that run for hours.</h2>
-        <p class="header-desc">57 event types. 7 recovery modes. 6 checkpoint policies. Hash-chained audit trail. Every component verified before resume.</p>
+        <p class="header-desc">60 event types. 7 recovery modes. 6 checkpoint policies. Hash-chained audit trail. Every component verified before resume.</p>
         <div class="header-badge">&#10003; Verified before resume</div>
       </div>
 
@@ -381,7 +381,7 @@
   <!-- MCP SERVER INTRO -->
   <section class="what-we-make-section" id="mcp-intro">
     <div class="what-we-make-container">
-      <p class="what-we-make-eyebra">thirteen tools, one protocol</p>
+      <p class="what-we-make-eyebra">fourteen tools, one protocol</p>
       <h2 class="what-we-make-title">DENY BY DEFAULT. WORKS WITH CLAUDE CODE.</h2>
       <div class="what-we-make-note">Route external side effects through the ledger without embedding the library.</div>
     </div>
@@ -393,7 +393,7 @@
       <div class="mcp-top">
         <div class="mcp-top-left">
           <span class="mcp-eyebrow">MCP SERVER</span>
-          <h2 class="mcp-headline">13 tools. Deny-by-default.<br>Works with Claude Code.</h2>
+          <h2 class="mcp-headline">MCP tools. Deny-by-default.<br>Works with Claude Code.</h2>
           <p class="mcp-desc">Route external side effects through the ledger without embedding the library.</p>
         </div>
         <div class="mcp-preview">
@@ -554,11 +554,11 @@ continuum validate run_4821</code></pre></div>
         <span class="card-label">METRICS</span>
         <div class="metrics-grid">
           <div class="metric-row">
-            <span class="metric-value">4400<span class="accent">+</span></span>
+            <span class="metric-value">5842<span class="accent">+</span></span>
             <span class="metric-label">TESTS COLLECTED</span>
           </div>
           <div class="metric-row">
-            <span class="metric-value">47</span>
+            <span class="metric-value">53</span>
             <span class="metric-label">CLI COMMANDS</span>
           </div>
           <div class="metric-row">
@@ -635,7 +635,7 @@ continuum validate run_4821</code></pre></div>
           </div>
           <div class="faq-answer" id="faq-answer-4">
             <span class="answer-label">ANSWER</span>
-            <p class="answer-text">It is framework-agnostic. There are adapters for generic Python, the OpenAI Agents SDK, LangGraph, and LangChain, plus a deny-by-default MCP server (13 tools) that lets Claude Code and other MCP clients route side effects through the ledger without embedding the library.</p>
+            <p class="answer-text">It is framework-agnostic. There are adapters for generic Python, the OpenAI Agents SDK, LangGraph, and LangChain, plus a deny-by-default MCP server that lets Claude Code and other MCP clients route side effects through the ledger without embedding the library.</p>
           </div>
         </div>
         <div class="faq-item">
@@ -718,6 +718,12 @@ continuum validate run_4821</code></pre></div>
                 <li><a href="https://github.com/Cyrax321/CONTINUUM/blob/main/README.md" target="_blank" rel="noopener">Documentation</a></li>
                 <li><a href="architecture.html">Architecture</a></li>
                 <li><a href="api/README.md">API Reference</a></li>
+                <li><a href="threat_model.md" title="What is protected, detected, and explicitly not">Threat Model</a></li>
+                <li><a href="signing_key_rotation.md" title="Rotating a keyed seal without breaking verification of older hash-only contracts">Signing Key Rotation</a></li>
+                <li><a href="contract_compatibility.md" title="A sealed promise verified by another build">Contract Compatibility</a></li>
+                <li><a href="multi_agent_isolation.md" title="How a shared run_id stays isolated between agents">Multi Agent Isolation</a></li>
+                <li><a href="cloud_api.md" title="The optional deployment layer">Cloud API</a></li>
+                <li><a href="CONTRIBUTING_ONBOARDING.md" title="Orientation for new contributors">Contributor Onboarding</a></li>
                 <li><a href="guides/README.md">Operator Guides</a></li>
                 <li><a href="GLOSSARY.md">Glossary</a></li>
                 <li><a href="concepts/README.md">Concepts</a></li>

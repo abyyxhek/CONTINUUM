@@ -71,7 +71,8 @@ class EventType(StrEnum):
     # semantic state
     # DECISION_CREATED payload may include caused_by: list[str] (1-128 chars each, max 32,
     # default []). Unknown ids raise ValueError. Field is hash-covered and old events
-    # without it load as []. FINDING_ADDED accepts the same links (issue #597).
+    # without it load as []. FINDING_ADDED and EVIDENCE_ADDED accept the same links
+    # (issue #597).
     DECISION_CREATED = "DECISION_CREATED"
     DECISION_INVALIDATED = "DECISION_INVALIDATED"
     EVIDENCE_ADDED = "EVIDENCE_ADDED"
@@ -165,15 +166,26 @@ class EventType(StrEnum):
     NOTIFICATION_SENT = "NOTIFICATION_SENT"
     NOTIFICATION_FAILED = "NOTIFICATION_FAILED"
 
+    # reviewer fatigue telemetry (issue #1411): audit facts for human oversight.
+    # Recorded facts, never folded: they leave projected state unchanged, but
+    # ride the same per-run hash chain as every other event so they are covered
+    # by verify().
+    REVIEW_PARKED = "REVIEW_PARKED"
+    REVIEW_BATCH_APPROVED = "REVIEW_BATCH_APPROVED"
+    FATIGUE_SIGNAL_RECORDED = "FATIGUE_SIGNAL_RECORDED"
+
 
 #: Event types whose payloads may carry ``caused_by`` causal links
-#: (issues #551, #597). Findings joined decisions and actions here:
-#: a finding derived from evidence links back to it under the same
-#: 32-id, 1-128-char caps and unknown-id refusal.
+#: (issues #551, #597). Findings and evidence joined decisions and actions
+#: here: a finding derived from evidence, or derived evidence derived from
+#: an earlier observation, links back under the same 32-id, 1-128-char
+#: caps and unknown-id refusal. Every writer (EventLog, SQLite, Postgres)
+#: validates against this tuple, so adding a type here wires them all.
 CAUSED_BY_TYPES = (
     EventType.DECISION_CREATED,
     EventType.ACTION_RECORDED,
     EventType.FINDING_ADDED,
+    EventType.EVIDENCE_ADDED,
 )
 
 
