@@ -244,3 +244,22 @@ def test_resume_with_changed_pinning_reports_the_diff_after_compaction(db: str) 
     payload = json.loads(out.getvalue())
     drift = "\n".join(payload["pinning_drift"])
     assert "prompt_sha256 changed" in drift
+
+
+# --- normalize_pinning edge cases (#2196) ---------------------------------- #
+
+
+def test_normalize_pinning_accepts_none_as_empty() -> None:
+    assert normalize_pinning(None) == {}
+
+
+def test_normalize_pinning_rejects_a_non_mapping() -> None:
+    with pytest.raises(ValueError, match="pinning must be an object of key -> short string"):
+        normalize_pinning(["prompt_sha256"])  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="pinning must be an object of key -> short string"):
+        normalize_pinning("prompt_sha256")  # type: ignore[arg-type]
+
+
+def test_normalize_pinning_drops_an_empty_string_value() -> None:
+    assert normalize_pinning({"prompt_sha256": ""}) == {}
+    assert normalize_pinning({"prompt_sha256": "abc", "model_id": ""}) == {"prompt_sha256": "abc"}
