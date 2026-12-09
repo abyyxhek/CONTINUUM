@@ -253,3 +253,22 @@ async def test_mcp_surface_maps_denial_to_proceed_false(tmp_path: Path) -> None:
         assert body["grant_id"] == "tok_9"
     finally:
         ctx.close()
+
+
+# --- scan_grants skips malformed and grant-less records (#2198) -------------- #
+
+
+def test_scan_grants_skips_a_record_with_no_usable_key(db: str) -> None:
+    """A completed record with a non-string key carries nothing to spend."""
+    with SQLiteStorage(db) as store:
+        store.append_event("run_1", EventType.ACTION_RECORDED, {"key": None, "status": "completed"})
+    spent, by_key = scan_grants(events(db))
+    assert spent == {} and by_key == {}
+
+
+def test_scan_grants_skips_a_completed_record_without_a_grant(db: str) -> None:
+    """A completed record that never carried a grant spends nothing."""
+    with SQLiteStorage(db) as store:
+        store.append_event("run_1", EventType.ACTION_RECORDED, {"key": "k1", "status": "completed"})
+    spent, by_key = scan_grants(events(db))
+    assert spent == {} and by_key == {}
