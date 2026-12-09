@@ -425,3 +425,53 @@ def test_render_is_stable_text(seeded: str) -> None:
         lines = render_policy_review(report)
         assert lines == render_policy_review(build_policy_review(store, "run_1"))
     assert lines[0] == "Advisory policy review (read-only; never feeds plan_repairs)"
+
+
+# --- empty history, revoked approvals, malformed events (#2193) ------------- #
+
+
+def test_empty_run_reports_no_window_and_no_side_effects(db_path: str) -> None:
+    """A run with no events still builds a report, with an open window."""
+    with SQLiteStorage(db_path) as store:
+        store.create_run(Run(run_id="run_empty", goal="g"))
+        report = build_policy_review(store, "run_empty")
+    assert report["window"]["first_event_at"] is None
+    assert report["window"]["last_event_at"] is None
+    assert report["side_effect_actions"] == []
+    assert render_policy_review(report)[0].startswith("Advisory policy review")
+
+
+def test_revoked_approval_is_counted(db_path: str) -> None:
+    with SQLiteStorage(db_path) as store:
+        store.create_run(Run(run_id="run_1", goal="g"))
+        store.append_event(
+            "run_1", EventType.APPROVAL_REVOKED, {"approval_id": "ap_9"}, source=Origin.HUMAN
+        )
+        report = build_policy_review(store, "run_1")
+    assert report["human_gates"]["approval_revoked"] == 1
+    assert "1 revoked" in "\n".join(render_policy_review(report))
+
+
+def test_action_record_without_an_action_dict_is_skipped(db_path: str) -> None:
+    """A raw ACTION_RECORDED event without a nested action must not crash."""
+    with SQLiteStorage(db_path) as store:
+        store.create_run(Run(run_id="run_1", goal="g"))
+        store.append_event("run_1", EventType.ACTION_RECORDED, {"key": "k-x", "status": "started"})
+        report = build_policy_review(store, "run_1")
+    assert report["side_effect_actions"] == []
+
+
+def test_render_notes_an_empty_side_effect_section(db_path: str) -> None:
+    with SQLiteStorage(db_path) as store:
+        store.create_run(Run(run_id="run_1", goal="g"))
+        text = "\n".join(render_policy_review(build_policy_review(store, "run_1")))
+    assert "(no side-effect actions recorded)" in text
+
+
+def test_unparseable_plan_steps_are_reported_in_the_render(db_path: str) -> None:
+    with SQLiteStorage(db_path) as store:
+        store.create_run(Run(run_id="run_1", goal="g"))
+        _repair(store, "run_1", ["junk", {"kind": ""}])
+        report = build_policy_review(store, "run_1")
+    assert report["unparsed_plan_steps"] == 2
+    assert "2 plan step(s) could not be read" in "\n".join(render_policy_review(report))
