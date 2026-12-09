@@ -121,6 +121,7 @@ def test_read_body_bounded_refuses_chunked_encoding(handler_class: Any) -> None:
     assert captured == [(400, {"error": "chunked Transfer-Encoding is not supported"})]
 
 
+# --- continuum_recovery_advisory failure arms (#2230) ----------------------- #
 # --- continuum_restore recovery-anchor arms (#2228) ------------------------- #
 
 
@@ -160,6 +161,83 @@ async def _seed_run(server: Any, run_id: str = "run_1") -> None:
 
 
 @pytest.mark.asyncio
+async def test_advisory_reports_no_liveness_when_its_probe_fails(
+    server_ctx: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failing liveness probe degrades to an empty verdict, never an error."""
+
+    def _boom(storage: Any, run_id: str) -> dict[str, Any]:
+        raise RuntimeError("health store down")
+
+    monkeypatch.setattr("continuum.recovery.health.advisory_for_storage", _boom)
+    server, _ = server_ctx
+    await _seed_run(server)
+    payload = await _call(server, "continuum_recovery_advisory", run_id="run_1")
+
+    assert payload["liveness"] == {"breached": False, "silence_seconds": None}
+
+
+@pytest.mark.asyncio
+async def test_advisory_carries_a_generated_trajectory_report(
+    server_ctx: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A trajectory report that exists is carried through as JSON."""
+
+    class _StubReport:
+        def model_dump(self, *, mode: str = "json") -> dict[str, Any]:
+            return {"x": 1}
+
+    monkeypatch.setattr(
+        "continuum.analysis.trajectory_report.health_maybe_generate_trajectory_report",
+        lambda storage, run_id: _StubReport(),
+    )
+    server, _ = server_ctx
+    await _seed_run(server)
+    payload = await _call(server, "continuum_recovery_advisory", run_id="run_1")
+
+    assert payload["trajectory_report"] == {"x": 1}
+
+
+@pytest.mark.asyncio
+async def test_advisory_omits_the_trajectory_report_when_generation_fails(
+    server_ctx: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failing trajectory generator is swallowed; the advisory still answers."""
+
+    def _boom(storage: Any, run_id: str) -> None:
+        raise RuntimeError("trajectory store down")
+
+    monkeypatch.setattr(
+        "continuum.analysis.trajectory_report.health_maybe_generate_trajectory_report",
+        _boom,
+    )
+    server, _ = server_ctx
+    await _seed_run(server)
+    payload = await _call(server, "continuum_recovery_advisory", run_id="run_1")
+
+    assert payload["trajectory_report"] is None
+
+
+@pytest.mark.asyncio
+async def test_advisory_marks_fatigue_unavailable_when_its_probe_fails(
+    server_ctx: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failing fatigue probe degrades to an unavailable status, never an error."""
+
+    def _boom(storage: Any, run_id: str) -> dict[str, Any]:
+        raise RuntimeError("fatigue store down")
+
+    monkeypatch.setattr("continuum.recovery.fatigue.fatigue_advisory", _boom)
+    server, _ = server_ctx
+    await _seed_run(server)
+    payload = await _call(server, "continuum_recovery_advisory", run_id="run_1")
+
+    assert payload["reviewer_fatigue"] == {
+        "status": "unavailable",
+        "error": "fatigue store down",
+    }
+
+
 async def test_restore_refuses_a_recovery_anchor_combined_with_a_target(
     server_ctx: tuple[Any, Any],
 ) -> None:
