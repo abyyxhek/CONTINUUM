@@ -19,7 +19,7 @@ import pytest
 from continuum.actions import ActionLedger
 from continuum.actions.grants import GrantDenied, normalize_grant, scan_grants
 from continuum.cli import ExitCode, main
-from continuum.events import EventType
+from continuum.events import Event, EventType
 from continuum.models import Run
 from continuum.storage import SQLiteStorage
 
@@ -168,6 +168,26 @@ def test_absence_of_grants_changes_nothing(db: str) -> None:
     assert "grant" not in payload
     spent, by_key = scan_grants(events(db))
     assert spent == {} and by_key == {}
+
+
+def test_scan_grants_skips_non_string_keys() -> None:
+    malformed = Event(
+        run_id="run_1",
+        sequence=1,
+        type=EventType.ACTION_RECORDED,
+        payload={"key": None, "grant": GRANT, "status": "completed"},
+    )
+    assert scan_grants([malformed]) == ({}, {})
+
+
+def test_scan_grants_skips_terminal_events_without_open_grants() -> None:
+    terminal = Event(
+        run_id="run_1",
+        sequence=1,
+        type=EventType.ACTION_RECORDED,
+        payload={"key": "refund:missing", "status": "completed"},
+    )
+    assert scan_grants([terminal]) == ({}, {})
 
 
 # --- audit integrity ------------------------------------------------------------- #
