@@ -1,13 +1,19 @@
-"""Coverage pins for the sidecar HTTP body-read refusal paths (issue #2283)."""
+"""Coverage pins for the sidecar HTTP body-read refusal paths (issue #2283)
+and the ``_append_projectable`` retry arms in the MCP server (issue #2383).
+"""
 
 from __future__ import annotations
 
 import io
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
 
+from continuum.events import EventType
+from continuum.mcp.server import ContinuumMCP, _append_projectable
 from continuum.serve.server import MAX_SIDECAR_BODY_BYTES, SidecarHTTP, SidecarServer
+from continuum.storage import ConcurrentWriteError, SQLiteStorage
 
 
 class _FakeHeaders:
@@ -107,3 +113,95 @@ def test_read_body_bounded_refuses_chunked_encoding(handler_class: Any) -> None:
     result, captured = _read_bounded(handler_class, {"Transfer-Encoding": "chunked"}, b"0\r\n\r\n")
     assert result is None
     assert captured == [(400, {"error": "chunked Transfer-Encoding is not supported"})]
+
+
+# --------------------------------------------------------------------------- #
+# ``_append_projectable`` retry arms (issue #2383)
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture
+def mcp_ctx() -> Iterator[ContinuumMCP]:
+    """A ``ContinuumMCP`` over in-memory storage with one seeded run."""
+    ctx = ContinuumMCP(storage=SQLiteStorage(":memory:"))
+    ctx.ensure_run("run-1", goal="Analyze 100 documents")
+    yield ctx
+    ctx.close()
+
+
+_PROGRESS_PAYLOAD: dict[str, Any] = {
+    "completed": 20,
+    "failed": 0,
+    "total": 100,
+    "pending": 80,
+}
+
+
+def _make_append_race(
+    ctx: ContinuumMCP, monkeypatch: pytest.MonkeyPatch, *, fail_times: int
+) -> dict[str, int]:
+    """Make ``append_event`` lose the optimistic-concurrency race first.
+
+    Returns the attempt counter so tests can assert how many appends ran.
+    """
+    real_append = ctx.storage.append_event
+    attempts = {"count": 0}
+
+    def append_event(*args: Any, **kwargs: Any) -> Any:
+        attempts["count"] += 1
+        if attempts["count"] <= fail_times:
+            raise ConcurrentWriteError("simulated concurrent write")
+        return real_append(*args, **kwargs)
+
+    monkeypatch.setattr(ctx.storage, "append_event", append_event)
+    return attempts
+
+
+def test_append_projectable_appends_on_first_try(mcp_ctx: ContinuumMCP) -> None:
+    """The success path commits the candidate and returns its projection (#2383)."""
+    state, event = _append_projectable(mcp_ctx, "run-1", EventType.TASK_UPDATED, _PROGRESS_PAYLOAD)
+    assert state.progress.completed == 20
+    assert state.progress.total == 100
+    assert event.sequence == 2
+    assert event.type is EventType.TASK_UPDATED
+
+
+def test_append_projectable_retries_after_one_concurrent_write(
+    mcp_ctx: ContinuumMCP, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One lost race is retried and the second attempt lands (#2383)."""
+    attempts = _make_append_race(mcp_ctx, monkeypatch, fail_times=1)
+    state, event = _append_projectable(mcp_ctx, "run-1", EventType.TASK_UPDATED, _PROGRESS_PAYLOAD)
+    assert state.progress.completed == 20
+    assert event.sequence == 2
+    assert attempts["count"] == 2
+
+
+def test_append_projectable_raises_after_losing_every_retry(
+    mcp_ctx: ContinuumMCP, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Losing the race on every attempt raises and records nothing (#2383)."""
+    attempts = _make_append_race(mcp_ctx, monkeypatch, fail_times=99)
+    with pytest.raises(ValueError, match="lost the race 3 times"):
+        _append_projectable(mcp_ctx, "run-1", EventType.TASK_UPDATED, _PROGRESS_PAYLOAD)
+    assert attempts["count"] == 3
+    assert len(list(mcp_ctx.storage.read_all_events("run-1"))) == 1
+
+
+def test_append_projectable_single_attempt_raises_after_one_loss(
+    mcp_ctx: ContinuumMCP, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With ``attempts=1`` a single lost race is already the last one (#2383)."""
+    attempts = _make_append_race(mcp_ctx, monkeypatch, fail_times=99)
+    with pytest.raises(ValueError, match="lost the race 1 times"):
+        _append_projectable(mcp_ctx, "run-1", EventType.TASK_UPDATED, _PROGRESS_PAYLOAD, attempts=1)
+    assert attempts["count"] == 1
+
+
+def test_append_projectable_zero_attempts_hits_the_unreachable_arm(
+    mcp_ctx: ContinuumMCP,
+) -> None:
+    """``attempts=0`` never enters the loop, so the guard after it fires (#2383)."""
+    with pytest.raises(AssertionError, match="unreachable"):
+        _append_projectable(mcp_ctx, "run-1", EventType.TASK_UPDATED, _PROGRESS_PAYLOAD, attempts=0)
+    assert len(list(mcp_ctx.storage.read_all_events("run-1"))) == 1
