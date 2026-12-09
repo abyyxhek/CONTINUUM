@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from continuum.checkpoint.manager import RestoredRun
 from continuum.environment.diff import EnvironmentDiff
 from continuum.models import (
@@ -391,3 +393,35 @@ def test_render_dashboard_omits_uncertain_section_when_nothing_is_uncertain() ->
     out = render_dashboard(_decision(can_resume=True))
     assert "UNCERTAIN SIDE EFFECTS" not in out
     assert "safe to resume:     yes" in out
+
+
+# --- negative-duration guard and reset (#2192, remaining arms) --------------- #
+#
+# The dashboard arms of #2192 (empty statuses, uncertain-actions section,
+# omitted RATIONALE) are already covered on main by
+# test_render_dashboard_shows_no_components_validated_when_statuses_empty and
+# test_render_dashboard_lists_uncertain_side_effects; only the two Metrics
+# arms below were still untested.
+
+
+def test_metrics_record_time_rejects_a_negative_duration() -> None:
+    m = Metrics()
+    with pytest.raises(ValueError, match="elapsed time may not be negative"):
+        m.record_time("step", -1.0)
+    assert "step" not in m.timers
+
+
+def test_metrics_reset_clears_all_three_collections_in_place() -> None:
+    m = Metrics()
+    m.increment(CHECKPOINTS_CREATED, 2)
+    m.record_time("validate", 1.5)
+    m.set_gauge("queue_depth", 7)
+    assert m.snapshot() == {
+        "counters": {CHECKPOINTS_CREATED: 2},
+        "timers": {"validate": 1.5},
+        "gauges": {"queue_depth": 7},
+    }
+    counters, timers, gauges = m.counters, m.timers, m.gauges
+    m.reset()
+    assert m.snapshot() == {"counters": {}, "timers": {}, "gauges": {}}
+    assert (m.counters, m.timers, m.gauges) == (counters, timers, gauges)
