@@ -15,15 +15,28 @@ resource, then the base version; a dependency found nowhere is left out.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
-from continuum.models import EnvironmentSnapshot, EnvResource
+from continuum.actions import ActionLedger
+from continuum.checkpoint import CheckpointManager
+from continuum.environment import StaticProvider, capture
+from continuum.events import EventType, Origin
+from continuum.models import (
+    EnvironmentSnapshot,
+    EnvResource,
+    RecoveryMode,
+    Run,
+)
 from continuum.recovery.planner import RepairKind, RepairPlan, RepairStep
 from continuum.recovery.simulate import (
     _copy_environment_with_overrides,
     _parse_step,
     parse_repair_plan,
+    simulate_recovery,
 )
+from continuum.storage import SQLiteStorage
 
 
 def test_a_repair_step_passes_through_unchanged() -> None:
@@ -163,6 +176,164 @@ def test_a_missing_base_starts_from_the_target_environment() -> None:
     result = _copy_environment_with_overrides("run_1", None, target, {"pandas"}, {})
     assert result is not None
     assert result.resources["pandas"] == target.resources["pandas"]
+
+
+# --- simulate_recovery step arms (#2224) ----------------------------------- #
+
+
+def _seed_action_run(db: str) -> str:
+    with SQLiteStorage(db) as store:
+        store.create_run_started(Run(run_id="run_act", goal="Send invoice cleanly"))
+        ActionLedger(store, "run_act").claim(
+            "send_invoice", {"invoice": "INV-1"}, key="invoice:INV-1"
+        )
+    return db
+
+
+def test_reconcile_action_for_a_missing_key_is_not_applied(tmp_path: Path) -> None:
+    db = _seed_action_run(str(tmp_path / "sim_missing.db"))
+    with SQLiteStorage(db) as store:
+        plan = RepairPlan(
+            steps=[RepairStep(kind=RepairKind.RECONCILE_ACTION, target="missing-key")]
+        )
+        outcome = simulate_recovery(store, "run_act", plan=plan)
+
+    result = outcome.step_results[0]
+    assert result.applied is False
+    assert result.detail == "action 'missing-key' not found in ledger"
+
+
+def test_human_review_reconciles_the_claimed_action(tmp_path: Path) -> None:
+    db = _seed_action_run(str(tmp_path / "sim_review.db"))
+    with SQLiteStorage(db) as store:
+        plan = RepairPlan(steps=[RepairStep(kind=RepairKind.HUMAN_REVIEW, target="invoice:INV-1")])
+        outcome = simulate_recovery(store, "run_act", plan=plan)
+
+    result = outcome.step_results[0]
+    assert result.applied is True
+    assert result.events_added == ("REVIEW_CONFIRMED",)
+    assert result.detail == "simulated human review confirmation"
+
+
+def test_replan_excluding_a_risky_step_drops_the_abort(tmp_path: Path) -> None:
+    """Excluding the repeating step removes the risk that forced ABORT."""
+    db = str(tmp_path / "sim_risk.db")
+    with SQLiteStorage(db) as store:
+        store.create_run_started(Run(run_id="run_risk", goal="Looping agent"))
+        store.append_event(
+            "run_risk",
+            EventType.PLAN_UPSERT,
+            {
+                "plan_id": "p1",
+                "units": [
+                    {
+                        "id": "step_bad",
+                        "title": "bad loop",
+                        "status": "pending",
+                        "depends_on": [],
+                    },
+                    {
+                        "id": "step_good",
+                        "title": "safe path",
+                        "status": "pending",
+                        "depends_on": [],
+                    },
+                ],
+            },
+        )
+        store.append_event(
+            "run_risk",
+            EventType.RISK_OBSERVED,
+            {"trigger": "token_runaway", "score": 0.9, "repeating_step": "step_bad"},
+            source=Origin.EXTERNAL_MONITOR,
+        )
+        CheckpointManager(store).checkpoint("run_risk", reason="cp1")
+
+        control = simulate_recovery(store, "run_risk", plan=RepairPlan(steps=[]))
+        assert control.post_mode is RecoveryMode.ABORT
+
+        plan = RepairPlan(steps=[RepairStep(kind=RepairKind.REPLAN_EXCLUDING, target="step_bad")])
+        outcome = simulate_recovery(store, "run_risk", plan=plan)
+    assert outcome.post_mode is not RecoveryMode.ABORT
+
+
+def test_replan_excluding_an_absent_step_adds_a_replanned_unit(tmp_path: Path) -> None:
+    db = str(tmp_path / "sim_replan.db")
+    with SQLiteStorage(db) as store:
+        store.create_run_started(Run(run_id="run_replan", goal="Exercise replan"))
+        store.append_event(
+            "run_replan",
+            EventType.PLAN_UPSERT,
+            {
+                "plan_id": "p1",
+                "units": [
+                    {
+                        "id": "step_bad",
+                        "title": "bad loop",
+                        "status": "pending",
+                        "depends_on": [],
+                    },
+                    {
+                        "id": "step_good",
+                        "title": "safe path",
+                        "status": "pending",
+                        "depends_on": [],
+                    },
+                ],
+            },
+        )
+        CheckpointManager(store).checkpoint("run_replan", reason="cp1")
+        plan = RepairPlan(
+            steps=[RepairStep(kind=RepairKind.REPLAN_EXCLUDING, target="step_missing")]
+        )
+        outcome = simulate_recovery(store, "run_replan", plan=plan)
+
+    assert "replanned_step" in {p.step_id for p in outcome.simulated_state.plan}
+
+
+def test_revalidated_dependency_uses_the_simulated_environment(tmp_path: Path) -> None:
+    """The post-repair assess runs against the simulated env, not None."""
+    db = str(tmp_path / "sim_postenv.db")
+    env_v1 = capture(
+        "run_dep", StaticProvider({"pandas": EnvResource(name="pandas", version="2.0")})
+    )
+    with SQLiteStorage(db) as store:
+        store.create_run_started(Run(run_id="run_dep", goal="Analyze dataset"))
+        store.append_event(
+            "run_dep",
+            EventType.DEPENDENCY_DECLARED,
+            {"resource": "pandas", "version": "2.0"},
+        )
+        CheckpointManager(store).checkpoint("run_dep", environment=env_v1, reason="baseline")
+        plan = RepairPlan(
+            steps=[RepairStep(kind=RepairKind.REVALIDATE_DEPENDENCY, target="pandas")]
+        )
+        outcome = simulate_recovery(
+            store,
+            "run_dep",
+            plan=plan,
+            plan_overrides={"dependency_versions": {"pandas": "2.2"}},
+            current_environment=None,
+        )
+
+    entries = outcome.post_decision.validation.report.statuses
+    dep = next(
+        e
+        for e in entries
+        if e.component.value == "external_dependency" and e.component_id == "pandas"
+    )
+    assert dep.status.value == "valid"
+    assert dep.detail == "verified unchanged"
+
+
+def test_estimated_progress_carries_the_declared_total(tmp_path: Path) -> None:
+    db = str(tmp_path / "sim_total.db")
+    with SQLiteStorage(db) as store:
+        store.create_run(Run(run_id="run_tot", goal="Three steps"))
+        store.append_event("run_tot", EventType.RUN_STARTED, {"goal": "Three steps", "total": 3})
+        outcome = simulate_recovery(store, "run_tot", plan=RepairPlan(steps=[]))
+
+    assert outcome.estimated_progress["total"] == 3
 
 
 # --- parse_repair_plan shapes (#2225) -------------------------------------- #
