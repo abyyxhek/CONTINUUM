@@ -194,7 +194,10 @@ def load_cadence_contract(path: Path | None = None) -> CadenceContract:
 def _last_event_ts(storage: Any, run_id: str) -> datetime | None:
     """Return timestamp of the last event for ``run_id``, or None."""
     try:
-        events = storage.read_events(run_id)
+        if hasattr(storage, "read_all_events"):
+            events = storage.read_all_events(run_id)
+        else:
+            events = storage.read_events(run_id)
     except Exception:
         return None
     if not events:

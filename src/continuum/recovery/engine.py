@@ -421,14 +421,28 @@ class RecoveryEngine:
                     raw_scope = _ev.payload.get("components") or _ev.payload.get("scope")
                     if isinstance(raw_scope, (list, tuple, set)):
                         for _c in raw_scope:
-                            if isinstance(_c, str) and _c.lower() not in ("pin", "constraints"):
-                                spec = curr_reg.get(_c)
+                            if not (isinstance(_c, str) and _c.strip()):
+                                continue
+                            name = _c.strip().lower()
+                            # Pin/constraints confirmations are invalidated by a
+                            # registry change; goal/progress and any other
+                            # non-constraint component survive (issue #1967).
+                            if name in ("pin", "constraints"):
+                                continue
+                            spec = curr_reg.get(_c)
+                            if spec is not None:
+                                # Keep a constraint id whose predicate digest
+                                # still matches; drop it when it changed.
                                 if (
-                                    spec
-                                    and conf_pred_digests
+                                    conf_pred_digests
                                     and conf_pred_digests.get(_c) == spec.digest
                                 ):
-                                    confirmed_components.add(_c.strip().lower())
+                                    confirmed_components.add(name)
+                            else:
+                                confirmed_components.add(name)
+                    else:
+                        # No explicit scope: keep the default non-pin components.
+                        confirmed_components.update(["goal", "progress"])
                     continue
 
             raw_scope = _ev.payload.get("components")

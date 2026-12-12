@@ -1254,11 +1254,13 @@ def cmd_watch(args: argparse.Namespace, storage: Storage, out: Any, err: Any) ->
         "breached": breached,
         "liveness": advisory,
     }
-    text = (
-        _liveness_text(advisory)
-        if breached
-        else f"Liveness ok for {run_id}: {advisory.get('silence_seconds')}"
-    )
+    silence = advisory.get("silence_seconds")
+    if breached:
+        text = _liveness_text(advisory)
+    elif silence is None:
+        text = f"Liveness ok for {run_id}: no events yet"
+    else:
+        text = f"Liveness ok for {run_id}: {silence}"
     if breached and on_breach == "webhook" and webhook_url:
         from continuum.recovery.notify import post_webhook
 
@@ -2884,7 +2886,7 @@ def cmd_briefing(args: argparse.Namespace, storage: Storage, out: Any, err: Any)
     resume_path = Path(".continuum/resume.json")
     if (
         not args.run_id
-        and getattr(args, "hook_event_name", "SessionStart") == "SessionStart"
+        and getattr(args, "hook_event_name", None) == "SessionStart"
         and not resume_path.exists()
     ):
         # Silent when no interrupted run, as required for token floor.
@@ -3842,7 +3844,7 @@ def cmd_hooks_install(args: argparse.Namespace, storage: Storage, out: Any, err:
     command = observe_command(db=args.db)
     gate_command = command[: -len("observe")] + "gate"
 
-    briefing_command = command[: -len("observe")] + "briefing"
+    briefing_command = command[: -len("observe")] + "briefing --hook-event-name SessionStart"
     precompact_command = command[: -len("observe")] + "precompact"
     # --with-gate is a request for enforcement, and enforcement is the one
     # thing this flag cannot fake. The installed hook resolves the same
@@ -6130,7 +6132,7 @@ def build_parser() -> argparse.ArgumentParser:
     briefing.add_argument(
         "--hook-event-name",
         dest="hook_event_name",
-        default="SessionStart",
+        default=None,
         help=argparse.SUPPRESS,
     )
     briefing.add_argument(
@@ -6630,7 +6632,7 @@ def main(
     # keeping cold-start latency well under a second. This fast path is
     # hook-only; a manual `continuum briefing --run-id X` still opens storage.
     if args.command == "briefing" and not getattr(args, "run_id", None):
-        hook_name = getattr(args, "hook_event_name", "SessionStart")
+        hook_name = getattr(args, "hook_event_name", None)
         if hook_name == "SessionStart" and not Path(".continuum/resume.json").exists():
             return ExitCode.OK
 

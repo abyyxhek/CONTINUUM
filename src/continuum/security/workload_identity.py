@@ -81,6 +81,12 @@ def _validate_spiffe_id(spiffe_id: str) -> None:
         )
     parts = spiffe_id[len("spiffe://") :].split("/", 1)
     path = parts[1] if len(parts) > 1 else ""
+    # A path-less SPIFFE ID (spiffe://<trust-domain>) is valid: the SPIFFE
+    # spec makes the path optional, and the trust domain's own authority is
+    # recommended to carry no path at all. Validate segments only when a path
+    # is actually present (issue #2036).
+    if not path:
+        return
     for segment in path.split("/"):
         if not segment:
             raise ValueError(f"malformed SPIFFE ID: empty path segment in {spiffe_id!r}")

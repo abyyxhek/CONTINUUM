@@ -118,9 +118,30 @@ def fold_action_events(events: Any) -> dict[str, Action]:
             act_dict = dict(raw_action)
             if "correlation_id" not in act_dict and "correlation_id" in payload:
                 act_dict["correlation_id"] = payload["correlation_id"]
-            actions[key] = Action.model_validate(act_dict)
+            new_action = Action.model_validate(act_dict)
+            # A losing concurrent claim must not revert a completed (or failed)
+            # action to STARTED/UNKNOWN: the effect's terminal status is sticky,
+            # and a later ACTION_RECORDED carrying a stale snapshot cannot erase
+            # it (issue #1972). COMPENSATED still overrides, because it records
+            # an explicit undo rather than a stale in-flight attempt.
+            existing = actions.get(key)
+            if (
+                existing is not None
+                and existing.status in (ActionStatus.COMPLETED, ActionStatus.FAILED)
+                and new_action.status in (ActionStatus.STARTED, ActionStatus.UNKNOWN)
+            ):
+                continue
+            actions[key] = new_action
         elif isinstance(raw_action, Action):
-            actions[key] = raw_action
+            new_action = raw_action
+            existing = actions.get(key)
+            if (
+                existing is not None
+                and existing.status in (ActionStatus.COMPLETED, ActionStatus.FAILED)
+                and new_action.status in (ActionStatus.STARTED, ActionStatus.UNKNOWN)
+            ):
+                continue
+            actions[key] = new_action
     return actions
 
 
@@ -708,6 +729,30 @@ class ActionLedger:
         head = self.storage.last_sequence(self.run_id)
         if self._folded_cache is not None and not refresh and head == self._cache_head:
             return self._folded_cache
+        # The fold only changes when an action event is appended. A non-action
+        # event (tool call, decision, checkpoint annotation, ...) advances the
+        # log head but leaves the fold untouched, so a cache built over the
+        # earlier prefix stays correct and need not be rebuilt (issue #2023).
+        if self._folded_cache is not None and not refresh and self._cache_head is not None:
+            has_action = False
+            try:
+                for ev in self.storage.read_events(self.run_id, after_sequence=self._cache_head):
+                    if ev.type in _ACTION_EVENT_TYPES:
+                        has_action = True
+                        break
+            except Exception:
+                has_action = True
+            if not has_action:
+                try:
+                    for ev in self.storage.read_archived_events(self.run_id):
+                        if ev.sequence > self._cache_head and ev.type in _ACTION_EVENT_TYPES:
+                            has_action = True
+                            break
+                except Exception:
+                    has_action = True
+            if not has_action:
+                self._cache_head = head
+                return self._folded_cache
         self._folded_cache = fold_action_events(self._merged_events())
         self._cache_head = head
         return self._folded_cache

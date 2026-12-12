@@ -604,6 +604,8 @@ def settle_authority(
     if dry_run:
         return AuthoritySettleReport(authority_id, verdict, detail, settled=False)
 
+    from datetime import UTC, datetime
+
     storage.append_event(
         run_id,
         EventType.AUTHORITY_RECONCILED,
@@ -611,7 +613,7 @@ def settle_authority(
             "authority_id": authority_id,
             "valid": verdict,
             "reason": detail,
-            "probed_payload": payload,
+            "probed_at": datetime.now(UTC).isoformat(),
         },
         source=Origin.DETERMINISTIC,
     )

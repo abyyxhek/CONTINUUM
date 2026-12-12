@@ -223,7 +223,16 @@ def _candidates_before_cascade(plan: list[PlanStep], trigger_step_id: str | None
             continue
         sequence = step.provenance.source_sequence
         recorded_earlier = sequence is not None and boundary is not None and sequence < boundary
-        if index < trigger_index or step.step_id in ancestors or recorded_earlier:
+        # The positional test (index < trigger_index) is a step_id sort, not
+        # execution order: plan_upsert stores state.plan sorted by step_id. It
+        # survives only for plans whose events carry no sequence and no
+        # dependencies (issue #2021). Drop it when both step and trigger carry
+        # a provenance.source_sequence so the sequence comparison is the only
+        # ordering signal contributed.
+        positional = index < trigger_index
+        if boundary is not None and sequence is not None:
+            positional = False
+        if positional or step.step_id in ancestors or recorded_earlier:
             candidates.append(step)
     return candidates
 
@@ -272,7 +281,9 @@ def locate_last_fact_gathering_step(
         s
         for s in candidates
         if s.status in verified_kinds
-        and _FACT_GATHERING_RE.search(f"{s.step_id} {s.description}".lower())
+        and _FACT_GATHERING_RE.search(
+            (re.sub(r"[_.\\-]+", " ", s.step_id) + " " + s.description).lower()
+        )
     ]
     if factual:
         best = max(
