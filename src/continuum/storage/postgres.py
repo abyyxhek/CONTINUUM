@@ -29,8 +29,8 @@ from __future__ import annotations
 import json
 import os
 import threading
-from collections.abc import Mapping, Sequence
-from contextlib import suppress
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +56,14 @@ from continuum.storage.base import (
     CorruptedRecord,
     RunNotFound,
     Storage,
+)
+from continuum.storage.blob import (
+    audit_blob_descriptor,
+    get_payload_offload_threshold,
+    is_offload_descriptor,
+    load_blob_payload,
+    maybe_offload_payload,
+    rehydrate_for_index,
 )
 from continuum.storage.compaction import resolve_compaction_bound
 
@@ -165,10 +173,13 @@ CREATE TABLE IF NOT EXISTS action_index (
     action_id TEXT NOT NULL,
     status TEXT NOT NULL,
     updated_seq BIGINT NOT NULL,
-    action_json TEXT NOT NULL
+    action_json TEXT NOT NULL,
+    rendered_key TEXT
 );
 
 CREATE INDEX IF NOT EXISTS action_index_run ON action_index(run_id);
+CREATE INDEX IF NOT EXISTS action_index_rendered_key
+    ON action_index(rendered_key) WHERE rendered_key IS NOT NULL;
 """
 
 
@@ -249,7 +260,26 @@ class PostgresStorage(Storage):
     def _create_schema(self) -> None:
         with self._lock:
             self._connection.execute(_SCHEMA)
+            # Postgres has no migration runner: the schema is created
+            # idempotently, so a database written before the column existed
+            # still has the old shape and is widened here (issue #1417).
+            self._connection.execute(
+                "ALTER TABLE action_index ADD COLUMN IF NOT EXISTS rendered_key TEXT"
+            )
+            self._connection.execute(
+                "CREATE INDEX IF NOT EXISTS action_index_rendered_key "
+                "ON action_index(rendered_key) WHERE rendered_key IS NOT NULL"
+            )
             self._backfill_action_index()
+            done = self._connection.execute(
+                "SELECT 1 FROM continuum_meta WHERE key = 'rendered_key_backfilled'"
+            ).fetchone()
+            if done is None:
+                self._backfill_rendered_key()
+                self._connection.execute(
+                    "INSERT INTO continuum_meta(key, value) VALUES ('rendered_key_backfilled', '1') "
+                    "ON CONFLICT (key) DO NOTHING"
+                )
 
     def _backfill_action_index(self) -> None:
         """Seed the projection from the log when it is empty (issue #216).
@@ -289,14 +319,53 @@ class PostgresStorage(Storage):
             entry = index_entry_from_payload(EventType(row["type"]), payload)
             if entry is None:
                 continue
-            key, run_id, action_id, status, action_json = entry
+            key, run_id, action_id, status, action_json, rendered_key = entry
             self._connection.execute(
                 "INSERT INTO action_index(key, run_id, action_id, status, "
-                "updated_seq, action_json) VALUES (%s, %s, %s, %s, %s, %s) "
+                "updated_seq, action_json, rendered_key) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s) "
                 "ON CONFLICT (key) DO UPDATE SET run_id = EXCLUDED.run_id, "
                 "action_id = EXCLUDED.action_id, status = EXCLUDED.status, "
-                "updated_seq = EXCLUDED.updated_seq, action_json = EXCLUDED.action_json",
-                (key, run_id, action_id, status, index_order_for(row["timestamp"]), action_json),
+                "updated_seq = EXCLUDED.updated_seq, action_json = EXCLUDED.action_json, "
+                "rendered_key = COALESCE(EXCLUDED.rendered_key, action_index.rendered_key)",
+                (
+                    key,
+                    run_id,
+                    action_id,
+                    status,
+                    index_order_for(row["timestamp"]),
+                    action_json,
+                    rendered_key,
+                ),
+            )
+
+    def _backfill_rendered_key(self) -> None:
+        """Fill ``rendered_key`` on pre-existing rows from the log (issue #1417).
+
+        Only the index's existing rows are touched: a database written before
+        the column existed keeps every row NULL, and the projection's own
+        backfill only runs against an empty table. Memory writes carry the
+        plaintext identity, so this is what makes an upgraded store answer the
+        same tenant query a fresh one does. Compacted stores keep their oldest
+        memory writes in ``events_archive`` only, so both tables are read.
+        """
+        rows = self._connection.execute(
+            "SELECT timestamp, type, payload FROM ("
+            "SELECT timestamp, type, payload FROM events_archive "
+            "UNION ALL "
+            "SELECT timestamp, type, payload FROM events) "
+            "WHERE type IN ('ACTION_RECORDED', 'ACTION_RECONCILED', 'ACTION_COMPENSATED')"
+        ).fetchall()
+        for row in rows:
+            payload = (
+                row["payload"] if isinstance(row["payload"], dict) else json.loads(row["payload"])
+            )
+            entry = index_entry_from_payload(EventType(row["type"]), payload)
+            if entry is None or entry[5] is None:
+                continue
+            self._connection.execute(
+                "UPDATE action_index SET rendered_key = %s WHERE key = %s AND rendered_key IS NULL",
+                (entry[5], entry[0]),
             )
 
     # -- transactions ----------------------------------------------------- #
@@ -306,6 +375,35 @@ class PostgresStorage(Storage):
 
     def _read(self) -> Any:
         return self._lock
+
+    @contextmanager
+    def atomic_claim(self, run_id: str, key: str | None = None) -> Iterator[None]:
+        """Wrap resolve and append in an atomic Postgres transaction with advisory lock.
+
+        Uses pg_advisory_xact_lock on the action key or run_id inside an explicit
+        transaction to ensure strict mutual exclusion during claim resolution and write.
+        """
+        lock_target = key or run_id
+        with self._write():
+            txn = self._connection.transaction()
+            txn.__enter__()
+            commit_on_exit = False
+            try:
+                self._connection.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                    (f"continuum:claim:{lock_target}",),
+                )
+                yield
+                commit_on_exit = True
+            except BaseException as exc:
+                if type(exc).__name__ in ("UnknownSideEffect", "GrantDenied", "LedgerError"):
+                    commit_on_exit = True
+                raise
+            finally:
+                if commit_on_exit:
+                    txn.__exit__(None, None, None)
+                else:
+                    txn.__exit__(Exception, Exception("rollback"), None)
 
     def close(self) -> None:
         """Close the connection. Later use raises from the driver."""
@@ -599,7 +697,10 @@ class PostgresStorage(Storage):
                 raise CorruptedRecord(
                     f"run {event.run_id!r} seq {event.sequence}: hash does not match content"
                 )
-            self._insert_event(event)
+            self._insert_event(
+                event,
+                raw_payload=rehydrate_for_index(event.payload, storage_dir=self.storage_dir),
+            )
         return event
 
     def _insert_event(self, event: Event, raw_payload: Mapping[str, Any] | None = None) -> None:
@@ -641,15 +742,24 @@ class PostgresStorage(Storage):
         entry = index_entry_from_payload(event.type, target_payload)
         if entry is None:
             return
-        key, run_id, action_id, status, action_json = entry
+        key, run_id, action_id, status, action_json, rendered_key = entry
         try:
             self._connection.execute(
                 "INSERT INTO action_index(key, run_id, action_id, status, "
-                "updated_seq, action_json) VALUES (%s, %s, %s, %s, %s, %s) "
+                "updated_seq, action_json, rendered_key) VALUES (%s, %s, %s, %s, %s, %s, %s) "
                 "ON CONFLICT (key) DO UPDATE SET run_id = EXCLUDED.run_id, "
                 "action_id = EXCLUDED.action_id, status = EXCLUDED.status, "
-                "updated_seq = EXCLUDED.updated_seq, action_json = EXCLUDED.action_json",
-                (key, run_id, action_id, status, index_order_for(event.timestamp), action_json),
+                "updated_seq = EXCLUDED.updated_seq, action_json = EXCLUDED.action_json, "
+                "rendered_key = COALESCE(EXCLUDED.rendered_key, action_index.rendered_key)",
+                (
+                    key,
+                    run_id,
+                    action_id,
+                    status,
+                    index_order_for(event.timestamp),
+                    action_json,
+                    rendered_key,
+                ),
             )
         except self._psycopg.IntegrityError as exc:
             raise CorruptedRecord(
@@ -662,7 +772,8 @@ class PostgresStorage(Storage):
         *,
         through_sequence: int | None = None,
         environment: EnvironmentSnapshot | None = None,
-    ) -> dict[str, int]:
+        constraints_path: Path | None = None,
+    ) -> dict[str, Any]:
         """Archive the pre-anchor prefix of a run's log (issue #239).
 
         A forced anchor checkpoint first records state at the boundary (its
@@ -680,52 +791,9 @@ class PostgresStorage(Storage):
         explicit ``through_sequence`` at or above the anchor marker is
         rejected here too instead of archiving and deleting it (issue #1078).
         """
-        from continuum.checkpoint.manager import CheckpointManager
-
-        lv = self.latest_version(run_id)
-        head = self.last_sequence(run_id)
-        needs_fresh_anchor = lv is None or through_sequence is not None or lv.source_sequence < head
-        if needs_fresh_anchor:
-            try:
-                manager = CheckpointManager(self)
-                # The anchor must project over full history: after an earlier
-                # compaction the live tail begins at the anchor markers with
-                # no RUN_STARTED, so a live-only fold would conclude the run
-                # never started (issue #648). Per-turn checkpoint evaluation
-                # deliberately keeps the cheaper live-tail read.
-                state = manager.project_current(run_id, full_history=True)
-                # The anchor becomes the newest checkpoint, so it inherits the
-                # environment the run validated against: writing it without one
-                # would leave a compacted run with no snapshot to diff a resumed
-                # capture against, and every resource would read as unknown
-                # (issue #762).
-                anchored = self.latest_checkpoint(run_id)
-                manager.checkpoint(
-                    run_id,
-                    state=state,
-                    force_version=True,
-                    environment=anchored.environment if anchored is not None else None,
-                )
-            except Exception as exc:
-                raise ValueError(f"run {run_id!r} could not be anchored: {exc}") from exc
-            lv = self.latest_version(run_id)
-        storage_version = lv
-        if storage_version is None:
-            raise ValueError(f"run {run_id!r} could not be anchored: no projectable state")
-        # The anchor marker is appended at the head of the log in the
-        # transaction below, so its sequence is the current head + 1. Without
-        # this bound the DELETE below would take the marker and every live
-        # row after it, and the next append would mint a fresh genesis that
-        # forks the live chain from the archive.
-        anchor_sequence = self.last_sequence(run_id) + 1
-        self._validate_compaction_bound(through_sequence, anchor_sequence)
-        through = (
-            through_sequence
-            if through_sequence is not None
-            else min(storage_version.source_sequence, self.last_sequence(run_id))
+        storage_version, through = resolve_compaction_bound(
+            self, run_id, through_sequence, environment=environment
         )
-        if through < 1:
-            raise ValueError("nothing to compact: anchor would be empty")
 
         with self._write(), self._connection.transaction():
             self._append_chained(
@@ -751,9 +819,23 @@ class PostgresStorage(Storage):
                 (run_id, through),
             )
 
-        return {"archived": max(archived, 0)}
+        warnings: list[str] = []
+        try:
+            from continuum.checkpoint.manager import CheckpointManager
 
-    def read_archived_events(self, run_id: str, *, upto: int | None = None) -> Sequence[Event]:
+            CheckpointManager(self).reinject_constraints(run_id, constraints_path=constraints_path)
+        except Exception as exc:  # compaction already committed
+            warnings.append(f"constraint re-injection: {exc}")
+
+        return {"archived": max(archived, 0), **({"warnings": warnings} if warnings else {})}
+
+    def read_archived_events(
+        self,
+        run_id: str,
+        *,
+        upto: int | None = None,
+        rehydrate: bool = True,
+    ) -> Sequence[Event]:
         """Compacted events from the archive, oldest first."""
         query = "SELECT * FROM events_archive WHERE run_id = %s"
         params: list[Any] = [run_id]
@@ -763,7 +845,7 @@ class PostgresStorage(Storage):
         query += " ORDER BY sequence ASC"
         with self._read():
             rows = self._connection.execute(query, params).fetchall()
-        return [self._row_to_event(row) for row in rows]
+        return [self._row_to_event(row, rehydrate=rehydrate) for row in rows]
 
     def foreign_action(self, key: str, *, exclude_run: str) -> Action | None:
         """Indexed cross-run ledger lookup (issue #216)."""
@@ -781,6 +863,47 @@ class PostgresStorage(Storage):
             raise CorruptedRecord(
                 f"action index row for key {key[:12]}... failed to load: {exc}"
             ) from exc
+
+    def enumerate_tenant_memory(
+        self, tenant: str, *, run_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Indexed enumeration of a tenant's memory writes (issue #1417).
+
+        Mirrors the SQLite engine: a range scan per memory prefix over the
+        ``rendered_key`` index, with the tenant decided in Python because the
+        two key shapes put the record key at different positions.
+        """
+        from continuum.gate import MEMORY_KEY_PREFIXES, split_memory_key
+
+        hits: list[dict[str, Any]] = []
+        with self._read():
+            for prefix in MEMORY_KEY_PREFIXES:
+                query = (
+                    "SELECT run_id, rendered_key, status FROM action_index "
+                    "WHERE rendered_key >= %s AND rendered_key < %s"
+                )
+                params: list[Any] = [prefix, prefix[:-1] + chr(ord(prefix[-1]) + 1)]
+                if run_id is not None:
+                    query += " AND run_id = %s"
+                    params.append(run_id)
+                for row in self._connection.execute(query, params).fetchall():
+                    rendered = row["rendered_key"]
+                    if rendered is None:
+                        continue
+                    parsed = split_memory_key(rendered)
+                    if parsed is None or parsed[0] != tenant:
+                        continue
+                    hits.append(
+                        {
+                            "run_id": row["run_id"],
+                            "rendered_key": rendered,
+                            "record_key": parsed[1],
+                            "status": row["status"],
+                        }
+                    )
+        if not hits:
+            return super().enumerate_tenant_memory(tenant, run_id=run_id)
+        return hits
 
     def rebuild_action_index(self) -> int:
         """Recompute the whole index from the log; returns corrected rows.
@@ -808,9 +931,17 @@ class PostgresStorage(Storage):
             with self._connection.cursor() as cur:
                 cur.executemany(
                     "INSERT INTO action_index(key, run_id, action_id, status, "
-                    "updated_seq, action_json) VALUES (%s, %s, %s, %s, %s, %s)",
+                    "updated_seq, action_json, rendered_key) VALUES (%s, %s, %s, %s, %s, %s, %s)",
                     [
-                        (key, entry[1], entry[2], entry[3], seq, entry[4])
+                        (
+                            key,
+                            entry[1],
+                            entry[2],
+                            entry[3],
+                            seq,
+                            entry[4],
+                            entry[5] if len(entry) > 5 else None,
+                        )
                         for key, (entry, seq) in canonical.items()
                     ],
                 )
@@ -843,7 +974,9 @@ class PostgresStorage(Storage):
         changed = sum(1 for k, val in expected.items() if stored.get(k) != val)
         return len(extra) + changed
 
-    def _canonical_index_rows(self) -> dict[str, tuple[tuple[str, str, str, str, str], int]]:
+    def _canonical_index_rows(
+        self,
+    ) -> dict[str, tuple[tuple[str, str, str, str, str, str | None], int]]:
         """Fold every run's action events; global last-write-per-key wins.
 
         The order value is not a position in the row stream -- it has to be
@@ -875,7 +1008,7 @@ class PostgresStorage(Storage):
                 "SELECT timestamp, run_id, sequence, type, payload FROM events) "
                 "ORDER BY timestamp, run_id, sequence"
             ).fetchall()
-        canonical: dict[str, tuple[tuple[str, str, str, str, str], int]] = {}
+        canonical: dict[str, tuple[tuple[str, str, str, str, str, str | None], int]] = {}
         for row in rows:
             raw = row["payload"]
             if not isinstance(raw, dict):
@@ -883,13 +1016,13 @@ class PostgresStorage(Storage):
                     raw = json.loads(raw)
                 except (json.JSONDecodeError, TypeError):
                     continue
-            payload = raw
-            if is_offload_descriptor(payload):
-                with suppress(Exception):
-                    payload = load_blob_payload(self.storage_dir, payload)
+            payload = rehydrate_for_index(raw, storage_dir=self.storage_dir)
             entry = index_entry_from_payload(EventType(row["type"]), payload)
             if entry is None:
                 continue  # not an action event, so it stores no index row
+            prior = canonical.get(entry[0])
+            if entry[5] is None and prior is not None and prior[0][5] is not None:
+                entry = (*entry[:5], prior[0][5])
             canonical[entry[0]] = (entry, index_order_for(row["timestamp"]))
         return canonical
 
@@ -934,7 +1067,9 @@ class PostgresStorage(Storage):
         except (ValueError, json.JSONDecodeError, TypeError) as exc:
             raise CorruptedRecord(
                 f"event {row['event_id']!r} (run {row['run_id']!r}, seq {row['sequence']}) "
-                f"failed to load: {exc}"
+                f"failed to load: {exc}",
+                run_id=row["run_id"],
+                sequence=int(row["sequence"]),
             ) from exc
 
         if rehydrate and is_offload_descriptor(raw_payload):
@@ -944,7 +1079,9 @@ class PostgresStorage(Storage):
                 effective_payload = load_blob_payload(self.storage_dir, raw_payload)
             except CorruptedRecord as exc:
                 raise CorruptedRecord(
-                    f"event sequence {seq} (run {row['run_id']!r}) missing or corrupt blob {sha256_hex!r}: {exc}"
+                    f"event sequence {seq} (run {row['run_id']!r}) missing or corrupt blob {sha256_hex!r}: {exc}",
+                    run_id=row["run_id"],
+                    sequence=seq,
                 ) from exc
         else:
             effective_payload = raw_payload
@@ -965,7 +1102,9 @@ class PostgresStorage(Storage):
         except (ValueError, ValidationError, TypeError) as exc:
             raise CorruptedRecord(
                 f"event {row['event_id']!r} (run {row['run_id']!r}, seq {row['sequence']}) "
-                f"failed to load: {exc}"
+                f"failed to load: {exc}",
+                run_id=row["run_id"],
+                sequence=int(row["sequence"]),
             ) from exc
 
     def verify_events(self, run_id: str, *, deep: bool = False) -> IntegrityReport:
@@ -978,6 +1117,10 @@ class PostgresStorage(Storage):
         only while its archived prefix is intact; removing the boundary
         events or editing history in the archive fails here instead of
         minting a fresh genesis out of whatever live rows survive.
+
+        ``checked`` covers every row audited, archived and live alike, and
+        ``trusted_through`` keeps a fully verified archived prefix even when a
+        live event further down the chain fails (#1814).
 
         When deep=True, also audits all referenced out-of-band blobs across
         both live and archived events.
@@ -1004,10 +1147,19 @@ class PostgresStorage(Storage):
                 is not None
             )
             if has_archive or any(r["type"] == "EVENT_LOG_ANCHORED" for r in rows):
-                archive_violations, archive_edge = self._audit_archive(run_id, deep=deep)
+                archive_violations, archive_edge, archive_checked = self._audit_archive(
+                    run_id, deep=deep
+                )
                 violations.extend(archive_violations)
+                checked += archive_checked
                 if archive_violations:
                     intact = False
+                elif archive_edge is not None:
+                    # The archived prefix verified in full, so it stays the
+                    # trusted prefix even when a live event later fails: the
+                    # report must describe the last verified sequence, not the
+                    # last verified live row (#1814).
+                    last_good = archive_edge[0]
 
         if archive_edge is not None:
             # The live chain must pick up exactly where the archive ends.
@@ -1100,18 +1252,20 @@ class PostgresStorage(Storage):
 
     def _audit_archive(
         self, run_id: str, *, deep: bool = False
-    ) -> tuple[list[IntegrityViolation], tuple[int, str] | None]:
+    ) -> tuple[list[IntegrityViolation], tuple[int, str] | None, int]:
         """Deep-audit one run's archived prefix (issue #239).
 
         The archive holds the run's verbatim beginning, so it can be held to
         the full genesis standard: sequence 1 with no predecessor, unbroken
         sequencing and hash linkage throughout, and every stored hash equal
-        to the recomputed digest. Returns the violations found plus the
-        ``(sequence, hash)`` edge the live chain must continue from, or
-        ``None`` when nothing is archived.
+        to the recomputed digest. Returns the violations found, the
+        ``(sequence, hash)`` edge the live chain must continue from (``None``
+        when nothing is archived), and how many archived rows were audited
+        so the caller can account for them in its own tally (#1814).
         """
         violations: list[IntegrityViolation] = []
         edge: tuple[int, str] | None = None
+        checked = 0
         prev_hash: str | None = None
         expected_sequence = 1
 
@@ -1119,6 +1273,7 @@ class PostgresStorage(Storage):
             "SELECT * FROM events_archive WHERE run_id = %s ORDER BY sequence ASC", (run_id,)
         ).fetchall()
         for row in rows:
+            checked += 1
             try:
                 event = self._row_to_event(row, rehydrate=False)
             except CorruptedRecord as exc:
@@ -1186,7 +1341,7 @@ class PostgresStorage(Storage):
             expected_sequence = event.sequence + 1
             edge = (event.sequence, event.hash) if event.hash is not None else None
 
-        return violations, edge
+        return violations, edge, checked
 
     # -- state versions --------------------------------------------------- #
 

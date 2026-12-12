@@ -183,6 +183,9 @@ class RecoveryDecisionDocument(BaseModel):
     restored: RestoredRunDocument
     uncertain_actions: list[Action] = Field(default_factory=list)
     rationale: list[str] = Field(default_factory=list)
+    impacted_files: list[str] = Field(default_factory=list)
+    tail_evidence: str | None = None
+    informed_retry: dict[str, Any] | None = None
 
 
 def _decision_to_document(decision: RecoveryDecision) -> RecoveryDecisionDocument:
@@ -205,6 +208,9 @@ def _decision_to_document(decision: RecoveryDecision) -> RecoveryDecisionDocumen
         ),
         uncertain_actions=list(decision.uncertain_actions),
         rationale=list(decision.rationale),
+        impacted_files=sorted(decision.impacted_files),
+        tail_evidence=decision.tail_evidence,
+        informed_retry=decision.informed_retry,
     )
 
 
@@ -232,6 +238,9 @@ def _document_to_decision(document: RecoveryDecisionDocument) -> RecoveryDecisio
         restored=restored,
         uncertain_actions=tuple(document.uncertain_actions),
         rationale=tuple(document.rationale),
+        impacted_files=frozenset(document.impacted_files),
+        tail_evidence=document.tail_evidence,
+        informed_retry=document.informed_retry,
     )
 
 

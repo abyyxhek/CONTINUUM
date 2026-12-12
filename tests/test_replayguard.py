@@ -12,7 +12,7 @@ from __future__ import annotations
 import io
 from decimal import Decimal
 from pathlib import Path
-from typing import TypedDict
+from typing import Any, TypedDict
 
 import pytest
 
@@ -118,6 +118,35 @@ def test_protected_call_raises_replayblocked_for_an_uncertain_action(db: str) ->
         )
     assert excinfo.value.decision.kind is GuardKind.BLOCK_UNCERTAIN
     assert excinfo.value.decision.key is not None
+
+
+def test_deny_reclaim_decision_carries_its_key(db: str) -> None:
+    # Same contract as BLOCK_UNCERTAIN (issue #735): every decision names the
+    # ledger key it is about. DENY_RECLAIM used to be built without the key,
+    # so protected_call hit its `decision.key is not None` checkpoint and
+    # raised a bare AssertionError instead of the documented ReplayBlocked
+    # (issue #1836).
+    seed(db, "send_invoice", "i:4", ActionStatus.FAILED)
+    assert verdict(db, "send_invoice", "i:4").key is not None
+
+
+def test_protected_call_raises_replayblocked_for_a_closed_action(db: str) -> None:
+    # A closed attempt (failed, compensated) must refuse with ReplayBlocked so
+    # the caller can claim again before retrying. The missing key turned the
+    # refusal into an AssertionError callers could not distinguish from a bug
+    # (issue #1836).
+    seed(db, "send_invoice", "i:4", ActionStatus.FAILED)
+    with pytest.raises(ReplayBlocked) as excinfo:
+        protected_call(
+            SQLiteStorage(db),
+            "run_1",
+            action_type="send_invoice",
+            key="i:4",
+            fn=lambda: "SHOULD_NOT_RUN",
+        )
+    assert excinfo.value.decision.kind is GuardKind.DENY_RECLAIM
+    assert excinfo.value.decision.key is not None
+    assert excinfo.value.kind is GuardKind.DENY_RECLAIM
 
 
 def make_run(db: str) -> None:
@@ -274,7 +303,9 @@ def test_a_non_canonical_result_completes_instead_of_refiring(db: str) -> None:
     )
     assert kind2 is GuardKind.SKIP_DUPLICATE
     assert len(fired) == 1, "the replay must answer from the record, not re-fire the effect"
-    assert result2 == repr(result1), "the journal degrades to a description of the real result"
+    assert result2 == {"amount": "Decimal('19.99')", "currency": "USD"}, (
+        "the journal degrades to a replayable description of the real result"
+    )
 
 
 def test_a_non_canonical_result_degrades_only_the_journal(db: str) -> None:
@@ -301,7 +332,9 @@ def test_a_non_canonical_result_degrades_only_the_journal(db: str) -> None:
         fn=lambda: {"SHOULD_NOT_RUN": True},
     )
     assert kind2 is GuardKind.SKIP_DUPLICATE
-    assert result2 == repr(result)
+    assert result2 == {"ids": "{1, 2, 3}"}, (
+        "the journal degrades to a replayable description of the real result"
+    )
 
 
 def test_exception_marks_uncertain_failure_and_reraises(db: str) -> None:
@@ -446,3 +479,223 @@ def run(*argv: str) -> tuple[int, str, str]:
     out, err = io.StringIO(), io.StringIO()
     code = main(list(argv), out=out, err=err)
     return code, out.getvalue(), err.getvalue()
+
+
+# --- semantic similarity wiring (issue #1029) ------------------------------------ #
+
+
+def seed_with_args(
+    db: str, action_type: str, rendered: str, status: ActionStatus, arguments: dict[str, Any]
+) -> None:
+    """Seed an ACTION_RECORDED row that carries the arguments similarity scores."""
+    from continuum.actions.idempotency import idempotency_key
+    from continuum.events import EventType
+
+    key = idempotency_key(action_type, None, scope="run_1", key=rendered)
+    action = {
+        "action_id": f"a_{rendered}_{status.value}",
+        "action_type": action_type,
+        "run_id": "run_1",
+        "arguments": arguments,
+        "status": status.value,
+    }
+    with SQLiteStorage(db) as store:
+        store.append_event("run_1", EventType.ACTION_RECORDED, {"key": key, "action": action})
+
+
+def similarity_verdict(
+    db: str,
+    action_type: str,
+    rendered: str,
+    arguments: dict[str, Any],
+    similarity: Any | None,
+):
+    from continuum.actions.ledger import fold_action_events
+
+    with SQLiteStorage(db) as store:
+        folded = fold_action_events(store.read_events("run_1"))
+    return evaluate(
+        action_type=action_type,
+        rendered_key=rendered,
+        run_id="run_1",
+        actions_by_key=folded,
+        similarity=similarity,
+        arguments=arguments,
+    )
+
+
+_PARAPHRASED = {
+    "customer": "acme",
+    "invoice_id": "INV-001",
+    "note": "settle the outstanding amount for INV-001",
+}
+
+
+def test_similarity_defaults_to_exact_so_a_paraphrase_stays_unclaimed(db: str) -> None:
+    # Regression guard: with no similarity configured, the rephrased call must
+    # still miss its prior claim. Silently defaulting to fuzzy would suppress
+    # side effects an operator never opted out of.
+    seed_with_args(db, "send_invoice", "pay INV-001", ActionStatus.COMPLETED, _PARAPHRASED)
+    decision = similarity_verdict(
+        db,
+        "send_invoice",
+        "settle outstanding amount for INV-001",
+        {**_PARAPHRASED, "note": "please settle the outstanding amount for INV-001"},
+        similarity=None,
+    )
+    assert decision.kind is GuardKind.DENY_UNCLAIMED
+
+
+def test_fuzzy_similarity_recognises_a_paraphrased_completed_action(db: str) -> None:
+    from continuum.actions.ledger import fold_action_events
+    from continuum.replay_similarity import SimilarityConfig
+
+    seed_with_args(db, "send_invoice", "pay INV-001", ActionStatus.COMPLETED, _PARAPHRASED)
+    decision = similarity_verdict(
+        db,
+        "send_invoice",
+        "settle outstanding amount for INV-001",
+        {
+            "customer": "acme",
+            "invoice_id": "INV-001",
+            "note": "please settle the outstanding amount for INV-001",
+        },
+        similarity=SimilarityConfig(kind="fuzzy", replay_threshold=0.60),
+    )
+    # The verdict is the dedup one, and it answers from the prior claim rather
+    # than the rendered key, so the caller can find the stored result.
+    assert decision.kind is GuardKind.SKIP_DUPLICATE
+    assert "matched by fuzzy similarity" in decision.reason
+    with SQLiteStorage(db) as store:
+        folded = fold_action_events(store.read_events("run_1"))
+    assert folded[decision.key].status is ActionStatus.COMPLETED
+
+
+def test_fuzzy_similarity_leaves_a_divergent_call_unclaimed(db: str) -> None:
+    # The fork band exists so a genuinely different call is not swallowed by
+    # the dedup: this must stay DENY_UNCLAIMED and keep the fork-detection
+    # surface intact.
+    from continuum.replay_similarity import SimilarityConfig
+
+    seed_with_args(db, "send_invoice", "pay INV-001", ActionStatus.COMPLETED, _PARAPHRASED)
+    decision = similarity_verdict(
+        db,
+        "send_invoice",
+        "refund INV-002",
+        {"customer": "globex", "invoice_id": "INV-002", "note": "refund a different invoice"},
+        similarity=SimilarityConfig(kind="fuzzy", replay_threshold=0.60),
+    )
+    assert decision.kind is GuardKind.DENY_UNCLAIMED
+
+
+def test_similarity_does_not_override_an_exact_match(db: str) -> None:
+    # The exact path already answers; similarity must not change that answer,
+    # including when the exact hit is a live claim rather than a completion.
+    from continuum.replay_similarity import SimilarityConfig
+
+    seed_with_args(db, "send_invoice", "pay INV-001", ActionStatus.STARTED, _PARAPHRASED)
+    decision = similarity_verdict(
+        db,
+        "send_invoice",
+        "pay INV-001",
+        _PARAPHRASED,
+        similarity=SimilarityConfig(kind="fuzzy", replay_threshold=0.60),
+    )
+    assert decision.kind is GuardKind.ALLOW
+    assert "matched by fuzzy similarity" not in decision.reason
+
+
+def test_a_similarity_matched_live_claim_stays_unclaimed(db: str) -> None:
+    # A paraphrase of an in-flight (STARTED) action is not this call's claim.
+    # Allowing it would fire the side effect a second time concurrently.
+    # It must stay DENY_UNCLAIMED because semantic matching only adopts completed actions.
+    from continuum.replay_similarity import SimilarityConfig
+
+    seed_with_args(db, "send_invoice", "pay INV-001", ActionStatus.STARTED, _PARAPHRASED)
+    decision = similarity_verdict(
+        db,
+        "send_invoice",
+        "settle outstanding amount for INV-001",
+        {**_PARAPHRASED, "note": "please settle the outstanding amount for INV-001"},
+        similarity=SimilarityConfig(kind="fuzzy", replay_threshold=0.60),
+    )
+    assert decision.kind is GuardKind.DENY_UNCLAIMED
+
+
+def test_similarity_fails_closed_when_the_scan_raises(db: str) -> None:
+    # An embedder that blows up must not turn a denial into an allow. The exact
+    # miss is the safe answer, so the scan degrades to unclaimed.
+    from continuum.replay_similarity import SimilarityConfig
+
+    def broken_embedder(_text: str) -> list[float]:
+        raise RuntimeError("embedding service down")
+
+    seed_with_args(db, "send_invoice", "pay INV-001", ActionStatus.COMPLETED, _PARAPHRASED)
+    decision = similarity_verdict(
+        db,
+        "send_invoice",
+        "settle outstanding amount for INV-001",
+        {**_PARAPHRASED, "note": "please settle the outstanding amount for INV-001"},
+        similarity=SimilarityConfig(kind="embedding", embedder=broken_embedder),
+    )
+    assert decision.kind is GuardKind.DENY_UNCLAIMED
+
+
+def test_similarity_never_matches_across_action_types(db: str) -> None:
+    from continuum.replay_similarity import SimilarityConfig
+
+    seed_with_args(db, "charge_card", "pay INV-001", ActionStatus.COMPLETED, _PARAPHRASED)
+    decision = similarity_verdict(
+        db,
+        "send_invoice",
+        "settle outstanding amount for INV-001",
+        {**_PARAPHRASED, "note": "please settle the outstanding amount for INV-001"},
+        similarity=SimilarityConfig(kind="fuzzy", replay_threshold=0.60),
+    )
+    assert decision.kind is GuardKind.DENY_UNCLAIMED
+
+
+def test_matched_by_similarity_cannot_pose_as_an_exact_duplicate(db: str) -> None:
+    # Structural pin for the review question on #1029: matched_by_similarity is
+    # what separates "answered from a paraphrase of prior work" from "answered
+    # from the call's own exact key", so an adopted match must set the flag,
+    # answer from a *different* ledger key, and say so in the reason, while an
+    # exact hit must leave all three clean even when a fuzzy backend is
+    # configured. If a later edit drops the note, the flag, or the key shift,
+    # this is the test that catches it.
+    from continuum.actions.idempotency import idempotency_key
+    from continuum.replay_similarity import SimilarityConfig
+
+    fuzzy = SimilarityConfig(kind="fuzzy", replay_threshold=0.60)
+    prior_key = str(idempotency_key("send_invoice", None, scope="run_1", key="pay INV-001"))
+    paraphrase_key = str(
+        idempotency_key(
+            "send_invoice", None, scope="run_1", key="settle outstanding amount for INV-001"
+        )
+    )
+
+    seed_with_args(db, "send_invoice", "pay INV-001", ActionStatus.COMPLETED, _PARAPHRASED)
+    replayed = similarity_verdict(
+        db,
+        "send_invoice",
+        "settle outstanding amount for INV-001",
+        {**_PARAPHRASED, "note": "please settle the outstanding amount for INV-001"},
+        similarity=fuzzy,
+    )
+    assert replayed.matched_by_similarity is True
+    # The adopted verdict answers from the prior action's ledger key, not the
+    # key this call rendered, which is the structural signature of a replay.
+    assert replayed.key == prior_key
+    assert replayed.key != paraphrase_key
+    assert "matched by fuzzy similarity" in replayed.reason
+
+    exact = similarity_verdict(
+        db,
+        "send_invoice",
+        "pay INV-001",
+        _PARAPHRASED,
+        similarity=fuzzy,
+    )
+    assert exact.matched_by_similarity is False
+    assert exact.key == prior_key
+    assert "matched by fuzzy similarity" not in exact.reason

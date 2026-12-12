@@ -30,7 +30,8 @@ Guarantees deliberately *not* claimed
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from heapq import merge
 from pathlib import Path
 from types import TracebackType
@@ -94,7 +95,27 @@ class CorruptedRecord(StorageError):
     """A stored record failed validation or its integrity hash.
 
     Reading is refused rather than returning state that cannot be trusted.
+
+    When the refusing record is an event row, ``run_id`` and ``sequence``
+    locate it so a caller whose job is diagnosis (recovery, under
+    ``on_unprojectable="degrade"``) can fold the clean prefix that precedes
+    it instead of losing the whole run (issue #1907). Both are ``None`` for
+    refusals raised outside a per-row read, where no location exists.
     """
+
+    run_id: str | None
+    sequence: int | None
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        run_id: str | None = None,
+        sequence: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.run_id = run_id
+        self.sequence = sequence
 
 
 class SchemaVersionError(StorageError):
@@ -137,7 +158,8 @@ class Storage(ABC):
         *,
         through_sequence: int | None = None,
         environment: EnvironmentSnapshot | None = None,
-    ) -> dict[str, int]:
+        constraints_path: Path | None = None,
+    ) -> dict[str, Any]:
         """Archive the pre-anchor prefix of a run's log (issue #239).
 
         Only meaningful on engines with ``events_archive``; callers check
@@ -157,8 +179,53 @@ class Storage(ABC):
         """
         raise NotImplementedError
 
-    def read_archived_events(self, run_id: str, *, upto: int | None = None) -> Sequence[Event]:
+    def _anchor_environment(
+        self, run_id: str, environment: EnvironmentSnapshot | None
+    ) -> EnvironmentSnapshot | None:
+        """The environment a forced anchor should record (#1049).
+
+        A caller-supplied snapshot wins. Without one the newest checkpoint's
+        recorded environment is carried forward: compaction observes the world,
+        it does not change it, so the last verified environment is the one the
+        boundary represents. ``None`` only survives when the run has no
+        checkpoint to inherit from, in which case there is nothing to carry.
+        """
+        if environment is not None:
+            return environment
+        prior = self.latest_checkpoint(run_id)
+        return prior.environment if prior is not None else None
+
+    def _validate_compaction_bound(
+        self, through_sequence: int | None, anchor_sequence: int
+    ) -> None:
+        """Reject an explicit ``through_sequence`` that would eat the anchor.
+
+        The live log must always retain its anchor marker (issue #705): a
+        bound at or above the marker's sequence archives and deletes the
+        marker and every live row after it, so the next append mints a fresh
+        genesis and the live chain forks away from the archive. Both
+        compaction backends call this with the sequence their transaction is
+        about to assign the marker, so the guard is defined once and cannot
+        drift between the two again (issue #1078).
+        """
+        if through_sequence is not None and through_sequence >= anchor_sequence:
+            raise ValueError(
+                f"through_sequence {through_sequence} would archive the anchor marker"
+                f" at sequence {anchor_sequence}: the live log must retain its anchor"
+            )
+
+    def read_archived_events(
+        self,
+        run_id: str,
+        *,
+        upto: int | None = None,
+        rehydrate: bool = True,
+    ) -> Sequence[Event]:
         """Read events moved into ``events_archive``, oldest first.
+
+        ``rehydrate`` forwards to the engine's payload rehydration path, so a
+        caller can inspect the raw offload descriptor instead of the blob it
+        names.
 
         Engines without an archive return an empty sequence, so a caller that
         wants "the whole recorded history" can concatenate this with
@@ -171,10 +238,16 @@ class Storage(ABC):
         it. Compaction exists to bound replay cost; an unbounded archive read
         would undo that.
         """
-        del run_id, upto
+        del run_id, upto, rehydrate
         return []
 
-    def read_all_events(self, run_id: str, *, upto: int | None = None) -> Sequence[Event]:
+    def read_all_events(
+        self,
+        run_id: str,
+        *,
+        upto: int | None = None,
+        rehydrate: bool = True,
+    ) -> Sequence[Event]:
         """Full history including archived prefix, sorted by sequence.
 
         After compaction the live log holds only the anchor and tail; any
@@ -197,8 +270,8 @@ class Storage(ABC):
         keeps a windowed caller (``replay --upto``) from loading a month of
         archived history to look at its first event.
         """
-        archived = list(self.read_archived_events(run_id, upto=upto))
-        live = list(self.read_events(run_id, upto=upto))
+        archived = list(self.read_archived_events(run_id, upto=upto, rehydrate=rehydrate))
+        live = list(self.read_events(run_id, upto=upto, rehydrate=rehydrate))
         if not archived:
             return live
         if not live:
@@ -233,6 +306,63 @@ class Storage(ABC):
         Same capability contract as :meth:`action_index_drift`.
         """
         raise NotImplementedError
+
+    @contextmanager
+    def atomic_claim(self, run_id: str, key: str | None = None) -> Iterator[None]:
+        """Wrap claim resolution and recording in an atomic transaction.
+
+        Storage backends implement this to ensure no racing writer can resolve
+        and append concurrently on the same store.
+        """
+        yield
+
+    def enumerate_tenant_memory(
+        self, tenant: str, *, run_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        """A tenant's memory writes, as ``{"run_id", "rendered_key", "record_key", "status"}``.
+
+        Tenant-level enumeration for the right-to-erasure surface (issue #1417).
+        Indexed engines answer it from ``action_index``; this default is the
+        event-scan fallback for engines with ``supports_action_index`` False, so
+        ``continuum forget`` behaves the same everywhere it can run at all.
+        Memory identity is tenant-scoped and global to the store, so the scan is
+        store-wide unless ``run_id`` narrows it.
+
+        Duplicate writes of the same key collapse: the ledger is one row per key,
+        and an erasure order asks for the record, not for every attempt that
+        touched it.
+        """
+        from continuum.events import EventType
+        from continuum.gate import is_memory_key, split_memory_key
+
+        hits: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+        runs = [self.get_run(run_id)] if run_id is not None else list(self.list_runs())
+        for run in runs:
+            for event in self.read_all_events(run.run_id):
+                if event.type is not EventType.ACTION_RECORDED:
+                    continue
+                rendered = event.payload.get("rendered_key")
+                if not isinstance(rendered, str) or not is_memory_key(rendered):
+                    continue
+                parsed = split_memory_key(rendered)
+                if parsed is None or parsed[0] != tenant:
+                    continue
+                identity = (run.run_id, rendered)
+                if identity in seen:
+                    continue
+                seen.add(identity)
+                action = event.payload.get("action")
+                status = str(action.get("status", "")) if isinstance(action, Mapping) else ""
+                hits.append(
+                    {
+                        "run_id": run.run_id,
+                        "rendered_key": rendered,
+                        "record_key": parsed[1],
+                        "status": status,
+                    }
+                )
+        return hits
 
     # -- lifecycle -------------------------------------------------------- #
 

@@ -35,7 +35,7 @@ dev = [
     "pytest-cov>=5.0",
     "pytest-asyncio>=0.23",
     "hypothesis>=6.0",
-    "ruff==0.16.8",
+    "ruff==0.17.3",
     "mypy>=1.13",
     "mcp>=2.0",
     # The adapter packages are optional runtime dependencies (see [project.optional-dependencies])
@@ -50,9 +50,23 @@ dev = [
 ]
 # The MCP server is optional: the core library and CLI never import it, so
 # installing CONTINUUM does not pull in a server stack you may not want.
-mcp = ["mcp>=2.0"]
+# tomli-w and PyYAML are here because `continuum mcp install` registers with
+# hosts whose own config files are not JSON (Codex CLI writes TOML, Continue
+# writes YAML). Both are imported lazily and only when such a host is
+# registered, so a host that needs neither pays for neither, and a missing one
+# is reported by name with the command that installs it.
+mcp = ["mcp>=2.0", "tomli-w>=1.0", "PyYAML>=6.0"]
+# The browser adapter is optional: it drives a real page through Playwright.
+# The package is imported lazily so the core library stays dependency-free.
+browser = ["playwright>=1.40"]
+# The Kubernetes adapter is optional: it runs one-shot jobs with the kubectl CLI
+# and requires the Kubernetes client to be importable. The client is imported
+# lazily so the core library stays dependency-free.
+kubernetes = ["kubernetes>=29"]
 # The OpenTelemetry bridge is optional: the core library never imports it.
-otel = ["opentelemetry-api>=1.20"]
+# The SDK is included because the span processor factory and its tests use the
+# SDK's SpanProcessor base and ReadableSpan types.
+otel = ["opentelemetry-api>=1.20", "opentelemetry-sdk>=1.20"]
 # The LangGraph adapter is optional: it wraps langgraph's StateGraph and tool
 # decorators with CONTINUUM's durability layer.
 langgraph = ["langgraph>=0.2"]
@@ -67,6 +81,9 @@ langchain = ["langchain>=0.3"]
 # Optional Ed25519 attestation of the event chain (continuum attest), kept out
 # of the core so the recovery path needs no crypto dependency.
 attest = ["cryptography>=45.0"]
+# SPIFFE workload identity integration for binding attestations (issue #745).
+# Imported lazily so core installs remain zero-dependency.
+spiffe = ["spiffe>=0.3.0"]
 # The PostgreSQL storage backend (B2.3) for multi-process / multi-host durability.
 # The core stays SQLite-only so a plain install needs no database driver.
 postgres = ["psycopg>=3.2"]
@@ -111,6 +128,13 @@ files = ["src/continuum"]
 # pydantic, and the families below are what stand between that clone and 26
 # errors from `mypy src/continuum` that say nothing about the code (#315). An
 # optional import added without a family here brings the errors back.
+
+# py-spiffe is an optional runtime dependency (the [spiffe] extra; published
+# on PyPI as the 'spiffe' package). It is imported lazily, so the module must
+# type-check without it installed.
+[[tool.mypy.overrides]]
+module = ["spiffe", "spiffe.*"]
+ignore_missing_imports = true
 
 # psycopg is an optional runtime dependency (the [postgres] extra). It is
 # imported lazily, so the module must type-check without it installed.

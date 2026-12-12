@@ -116,6 +116,88 @@ def resolve_scope(*candidates: object) -> str | None:
     return next(iter(found))
 
 
+def dependencies_for_contract(contract: RecoveryContract) -> list[str]:
+    """Derive external dependency names from a sealed recovery contract."""
+    deps: list[str] = []
+    for line in contract.evidence:
+        prefix = "localized recovery scoped to: "
+        if line.startswith(prefix):
+            raw = line[len(prefix) :].strip()
+            deps.extend([d.strip() for d in raw.split(",") if d.strip()])
+    for action in contract.required_actions:
+        prefix = "revalidate_dependency:"
+        if action.startswith(prefix):
+            dep = action[len(prefix) :].strip()
+            if dep and dep not in deps:
+                deps.append(dep)
+    return deps
+
+
+_DEP_PREFIXES: tuple[str, ...] = ("ext:", "service:")
+
+
+def dependencies_for_action(action: Any) -> list[str]:
+    """Derive external dependency names from an action or action-like object."""
+    if action is None:
+        return []
+    if isinstance(action, str):
+        if action.startswith(_DEP_PREFIXES):
+            return [action.strip()]
+        return []
+    dep = getattr(action, "dep_scope", None)
+    if isinstance(action, dict):
+        dep = action.get("dep_scope") or action.get("dependency")
+        if not dep and isinstance(action.get("action_type"), str):
+            act_type = action["action_type"]
+            if act_type.startswith(_DEP_PREFIXES):
+                return [act_type.strip()]
+    elif dep is None:
+        act_type = getattr(action, "action_type", None)
+        if isinstance(act_type, str) and act_type.startswith(_DEP_PREFIXES):
+            return [act_type.strip()]
+    if not dep or not isinstance(dep, str):
+        return []
+    if "," in dep:
+        return [d.strip() for d in dep.split(",") if d.strip()]
+    return [dep.strip()]
+
+
+def derive_recovery_dependencies(
+    *,
+    dependency: str | None = None,
+    dependencies: Iterable[str] | None = None,
+    contract: RecoveryContract | None = None,
+    action: Any | None = None,
+    action_type: str | None = None,
+    scope: Iterable[str] | None = None,
+) -> list[str]:
+    """Derive external dependency names from explicit inputs, contract, action, or scope."""
+    out: list[str] = []
+    if dependency:
+        out.append(dependency)
+    if dependencies:
+        for d in dependencies:
+            if d and d not in out:
+                out.append(d)
+    if scope:
+        for s in scope:
+            if s and s not in out:
+                out.append(s)
+    if contract is not None:
+        for d in dependencies_for_contract(contract):
+            if d not in out:
+                out.append(d)
+    if action is not None:
+        for d in dependencies_for_action(action):
+            if d not in out:
+                out.append(d)
+    if action_type is not None and not out and scope is None:
+        for d in dependencies_for_action(action_type):
+            if d not in out:
+                out.append(d)
+    return out
+
+
 class LedgerError(RuntimeError):
     """Base class for ledger failures."""
 
@@ -180,6 +262,11 @@ class RecoveryLedgerEntry:
         if self.scope is not None:
             content["scope"] = self.scope
         return content
+
+    @property
+    def dependency(self) -> str | None:
+        """Backward-compatible view of the scope a record charges."""
+        return self.scope
 
     def verify(self) -> bool:
         """Whether the entry's content hash still matches its content."""
@@ -408,6 +495,39 @@ def _ceiling(limit: int, global_limit: int | None) -> int:
     return min(limit, global_limit)
 
 
+def _scoped_limit(
+    resolved: str | None,
+    max_attempts: int,
+    dependency_budgets: Mapping[str, Any] | None,
+) -> int:
+    """The attempt ceiling for a resolved scope, honouring a limits registry.
+
+    A named scope reads the limit the registry holds for that dependency, and
+    run-wide (``None``) reads the registry's ``default_max_attempts``: a query
+    asked about a dependency by scope is the same question as one asked about
+    it by name, and the registry's global default is the run-wide ceiling
+    (#1816). Without a registry the caller's number stands, so a query that
+    carries no budgets is unchanged.
+
+    Booleans are rejected the way :func:`load_budgets` rejects them: a budget
+    file cannot make ``true`` a ceiling, and neither can a hand-built mapping.
+    """
+    if dependency_budgets is None:
+        return max_attempts
+    if resolved is None:
+        default_max = dependency_budgets.get("default_max_attempts")
+        if isinstance(default_max, int) and not isinstance(default_max, bool):
+            return default_max
+        return max_attempts
+    limit = max_attempts_for_dependency(dependency_budgets, resolved, fallback=max_attempts)
+    if limit is None:
+        # Unreachable while ``fallback`` is an int, but the resolution
+        # signature allows no ceiling at all, and a zero budget is a real
+        # "no attempts" ceiling rather than an absent one.
+        return max_attempts
+    return limit
+
+
 def _marker_covers(entry: RecoveryLedgerEntry, scope: str | None) -> bool:
     """Whether an anchored ``human_required`` marker blocks ``scope``.
 
@@ -538,11 +658,17 @@ class RecoveryLedger:
     def record_attempt(
         self,
         run_id: str,
+        action_type: str | None = None,
         *,
         scope: object = None,
         note: str = "",
         max_attempts: int | None = None,
         global_max_attempts: int | None = None,
+        dependency: str | None = None,
+        dependencies: Iterable[str] | None = None,
+        contract: RecoveryContract | None = None,
+        action: Any | None = None,
+        dependency_budgets: Mapping[str, Any] | None = None,
     ) -> int:
         """Record one recovery attempt and return the new count for its scope.
 
@@ -561,7 +687,77 @@ class RecoveryLedger:
         a per-dependency limit configured above it still escalates at the
         run-wide number, so a scope can never buy more attempts than the run
         was ever allowed (issue #744).
+
+        The older ``dependency``, ``dependencies``, ``contract``, ``action``,
+        ``action_type``, and ``dependency_budgets`` spelling is accepted: every
+        derived dependency gets its own scoped attempt entry, and its own ceiling
+        from ``dependency_budgets`` when present.
         """
+        deps = (
+            derive_recovery_dependencies(
+                dependency=dependency,
+                dependencies=dependencies,
+                contract=contract,
+                action=action,
+                action_type=action_type if scope is None else None,
+            )
+            if (
+                dependency is not None
+                or dependencies is not None
+                or contract is not None
+                or action is not None
+                or (action_type is not None and scope is None)
+            )
+            else []
+        )
+        if deps:
+            if dependency_budgets is None:
+                try:
+                    from continuum.budgets import DEFAULT_BUDGETS_PATH, load_budgets
+
+                    dependency_budgets = load_budgets(Path(DEFAULT_BUDGETS_PATH))
+                except Exception:
+                    dependency_budgets = None
+            total = 0
+            for dep in deps:
+                with self._locked(run_id):
+                    entries = self._backend.load(run_id)
+                    resolved = _normalize_scope(dep)
+                    sealed = self._seal_and_save(
+                        run_id, entries, kind=LedgerEntryKind.ATTEMPT, note=note, scope=resolved
+                    )
+                    total = (
+                        sum(
+                            1
+                            for e in entries
+                            if e.kind == LedgerEntryKind.ATTEMPT.value and e.scope == resolved
+                        )
+                        + 1
+                    )
+                    limit = max_attempts_for_dependency(
+                        dependency_budgets, dep, fallback=max_attempts
+                    )
+                    if limit is not None:
+                        limit = _ceiling(limit, global_max_attempts)
+                    escalated = any(
+                        e.kind == LedgerEntryKind.GATE.value
+                        and e.gate == HUMAN_REQUIRED
+                        and _marker_covers(e, resolved)
+                        for e in entries
+                    )
+                    if limit is not None and total >= limit and not escalated:
+                        self._seal_and_save(
+                            run_id,
+                            [*entries, sealed],
+                            kind=LedgerEntryKind.GATE,
+                            gate=HUMAN_REQUIRED,
+                            anchor=True,
+                            scope=resolved,
+                            note=f"attempt {total} for scope {resolved} reached the escalation "
+                            f"threshold {limit}",
+                        )
+            return total
+
         resolved = resolve_scope(scope)
         with self._locked(run_id):
             entries = self._backend.load(run_id)
@@ -597,30 +793,20 @@ class RecoveryLedger:
                     note=f"attempt {count} for scope {label} reached the escalation "
                     f"threshold {limit}",
                 )
-                count = (
-                    sum(
-                        1
-                        for e in entries
-                        if e.kind == LedgerEntryKind.ATTEMPT.value and e.dependency is None
-                    )
-                    + 1
-                )
-                escalated = any(
-                    e.kind == LedgerEntryKind.GATE.value and e.gate == HUMAN_REQUIRED
-                    for e in entries
-                )
-                if max_attempts is not None and count >= max_attempts and not escalated:
-                    self._seal_and_save(
-                        run_id,
-                        [*entries, sealed],
-                        kind=LedgerEntryKind.GATE,
-                        gate=HUMAN_REQUIRED,
-                        anchor=True,
-                        note=f"attempt {count} reached the escalation threshold {max_attempts}",
-                    )
-                return count
 
-    def attempts(self, run_id: str, *, scope: object = None) -> int:
+        return count
+
+    def attempts(
+        self,
+        run_id: str,
+        action_type: str | None = None,
+        *,
+        scope: object = None,
+        dependency: str | None = None,
+        dependencies: Iterable[str] | None = None,
+        contract: RecoveryContract | None = None,
+        action: Any | None = None,
+    ) -> int:
         """The attempt count for ``scope``: how many of its ATTEMPT entries survive.
 
         ``scope`` is reduced by :func:`resolve_scope`; without one this counts
@@ -629,6 +815,30 @@ class RecoveryLedger:
         recorded as an anchored GATE entry (see ``record_attempt``) rather than
         inferred from the number.
         """
+        deps = (
+            derive_recovery_dependencies(
+                dependency=dependency,
+                dependencies=dependencies,
+                contract=contract,
+                action=action,
+                action_type=action_type if scope is None else None,
+            )
+            if (
+                dependency is not None
+                or dependencies is not None
+                or contract is not None
+                or action is not None
+                or (action_type is not None and scope is None)
+            )
+            else []
+        )
+        if deps:
+            return sum(
+                1
+                for e in self.entries(run_id)
+                if e.kind == LedgerEntryKind.ATTEMPT.value
+                and e.scope in {_normalize_scope(d) for d in deps}
+            )
         resolved = resolve_scope(scope)
         return sum(
             1
@@ -639,10 +849,16 @@ class RecoveryLedger:
     def requires_human(
         self,
         run_id: str,
+        action_type: str | None = None,
         *,
         scope: object = None,
         max_attempts: int = 3,
         global_max_attempts: int | None = None,
+        dependency: str | None = None,
+        dependencies: Iterable[str] | None = None,
+        contract: RecoveryContract | None = None,
+        action: Any | None = None,
+        dependency_budgets: Mapping[str, Any] | None = None,
     ) -> bool:
         """True once ``scope`` has reached the human-in-the-loop threshold.
 
@@ -652,6 +868,48 @@ class RecoveryLedger:
         answers the run-wide query, because an unknown-ownership caller cannot
         assume some other dependency's escalation is not its own (issue #744).
         """
+        deps = (
+            derive_recovery_dependencies(
+                dependency=dependency,
+                dependencies=dependencies,
+                contract=contract,
+                action=action,
+                action_type=action_type if scope is None else None,
+            )
+            if (
+                dependency is not None
+                or dependencies is not None
+                or contract is not None
+                or action is not None
+                or (action_type is not None and scope is None)
+            )
+            else []
+        )
+        if deps:
+            if dependency_budgets is None:
+                try:
+                    from continuum.budgets import DEFAULT_BUDGETS_PATH, load_budgets
+
+                    dependency_budgets = load_budgets(Path(DEFAULT_BUDGETS_PATH))
+                except Exception:
+                    dependency_budgets = None
+            for dep in deps:
+                limit = max_attempts_for_dependency(dependency_budgets, dep, fallback=max_attempts)
+                if limit is not None:
+                    limit = _ceiling(limit, global_max_attempts)
+                resolved = _normalize_scope(dep)
+                entries = self.entries(run_id)
+                if any(
+                    e.kind == LedgerEntryKind.GATE.value
+                    and e.gate == HUMAN_REQUIRED
+                    and _marker_covers(e, resolved)
+                    for e in entries
+                ):
+                    return True
+                if limit is not None and self._attempt_count(entries, resolved) >= limit:
+                    return True
+            return False
+
         resolved = resolve_scope(scope)
         entries = self.entries(run_id)
         if any(
@@ -661,7 +919,13 @@ class RecoveryLedger:
             for e in entries
         ):
             return True
-        limit = _ceiling(max_attempts, global_max_attempts)
+        # A scope or run-wide query honours the limits registry too: querying a
+        # dependency by scope asked the same question as querying it by name,
+        # and reading only the caller's default made a dependency budgeted at
+        # one attempt report a third attempt's worth of room (#1816).
+        limit = _ceiling(
+            _scoped_limit(resolved, max_attempts, dependency_budgets), global_max_attempts
+        )
         return self._attempt_count(entries, resolved) >= limit
 
     def budget(
@@ -669,8 +933,10 @@ class RecoveryLedger:
         run_id: str,
         *,
         scope: object = None,
+        dependency: str | None = None,
         max_attempts: int = 3,
         global_max_attempts: int | None = None,
+        dependency_budgets: Mapping[str, Any] | None = None,
     ) -> BudgetStatus:
         """The allowance standing for ``scope``: counts only, for a contract or
         a CLI to print.
@@ -679,10 +945,25 @@ class RecoveryLedger:
         the scope it actually resolved, so a caller whose ownership was
         ambiguous can see that it fell back to the run-wide bucket rather than
         silently getting a private one.
+
+        ``dependency_budgets`` supplies the ceiling the registry configures for
+        the resolved scope, run-wide default included. The number the caller
+        passes is a default, not an override: a dependency budgeted at one
+        attempt must be reported as such, or the sealed contract asserts
+        attempts remain for a budget that is already spent (#1846).
         """
-        resolved = resolve_scope(scope)
+        if dependency is not None and not scope and dependency_budgets is None:
+            try:
+                from continuum.budgets import DEFAULT_BUDGETS_PATH, load_budgets
+
+                dependency_budgets = load_budgets(Path(DEFAULT_BUDGETS_PATH))
+            except Exception:
+                dependency_budgets = None
+        resolved = resolve_scope(scope or dependency)
         entries = self.entries(run_id)
-        limit = _ceiling(max_attempts, global_max_attempts)
+        limit = _ceiling(
+            _scoped_limit(resolved, max_attempts, dependency_budgets), global_max_attempts
+        )
         escalated = any(
             e.kind == LedgerEntryKind.GATE.value
             and e.gate == HUMAN_REQUIRED

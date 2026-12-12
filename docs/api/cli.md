@@ -36,17 +36,23 @@ continuum --json <command>                    # machine-readable output
 | `tree <run_id> [--limit <n>]` | Show a parent run and its children. `--limit` shows only the newest `n` children. |
 | `fork <run_id> --reason <text>` | Approve a divergent continuation as a child run. Mutates storage. |
 | `compact <run_id>` | Archive the pre-anchor log prefix. Mutates storage. |
+| `conformance --url <endpoint> [--token <tok>] [--confirm-token <tok>]` | Run wire protocol conformance test suite against HTTP endpoint. |
 | `checkpoint <run_id>` | Force a state checkpoint. |
 | `observe` | Record one observed tool completion. Mutates storage. |
 | `gateway` | Run the enforcing HTTP proxy for registered upstreams. Mutates storage. |
 | `briefing [--run-id <id>] [--raw-summary]` | Session-start context, curated by provenance: verified contract facts and system-derived lessons before agent-authored summaries, stale items quarantined with reasons. Read-only; `--raw-summary` is the diagnostic path to the verbatim agent summary (#742). |
 | `gate` | Decide whether a tool call may proceed (pre-tool-use hook). Read-only. |
 | `hooks` | Manage host-side observation hooks. |
+| `daemon` | Run CONTINUUM as a background gateway daemon. Mutates storage if detached. |
 | `mcp install` | Register the MCP server with a host, baking resolved absolute paths (issue #834). Mutates host config. |
 | `mcp remove` | Remove the registration `mcp install` wrote. Mutates host config. |
+| `mcp doctor` | Diagnose why a host cannot connect to the MCP server. Read-only. |
+| `agents` | Render the instruction files each coding IDE reads, from one hashed source. Refuses to overwrite a file it did not write. |
+| `doctor` | Report, per IDE, whether CONTINUUM is wired up, current and authorized. Read-only. |
 | `verify <run_id>` | Re-audit the event chain for tampering. |
 | `reconcile <run_id>` | Settle uncertain actions with registered probes. Mutates storage. |
 | `actions <run_id>` | List recorded side effects and flag uncertain outcomes. |
+| `evidence-chain <run_id> [--action-key <k>] [--correlation-id <id>] [--unmatched-only]` | Show action-to-tool evidence chains, correlated by identifier across compaction. Read-only. |
 | `show-contract <run_id>` | Print the recovery contract for the run. |
 | `replay <run_id>` | Replay events and verify the stored state version. |
 | `benchmark [--total <n>]` | Run the CONTINUUM-Bench harness (default: 200 documents per run). |
@@ -72,7 +78,6 @@ continuum --json <command>                    # machine-readable output
 | `rewind` | Rewind workspace and projection to a checkpoint. |
 | `watch` | Watch a run for liveness breach, optionally notify via webhook. See [liveness watch](../guides/liveness-watch.md). |
 | `notify-test [run_id]` | POST a test notification to every endpoint in the webhook registry. Verifies wiring without a real blockage. See [webhooks](../guides/webhooks.md). |
-| `providers <ACTION> <run_id>` | Configure the environment providers a run trusts at resume (`add`, `remove`, `list`, `check`). `add`/`remove` mutate storage; `check` resolves exactly as resume would. See [configured providers](../guides/environment-providers.md). |
 
 ## Examples
 
@@ -141,6 +146,37 @@ file that maps action types at the top level registers nothing, so `reconcile`
 reports every uncertain action as having no probe rather than saying the registry
 was wrong (issue #322).
 
+### What a command probe must print
+
+The probe receives the full `Action` record as JSON on stdin (a probe that needs
+no context can ignore it) and answers on its **last stdout line**, in exactly one
+of these forms:
+
+```text
+occurred=true      # the effect happened; the action is settled completed
+occurred=false     # the effect did not happen; the action is settled failed
+occurred=unknown   # could not tell; the action stays pending
+```
+
+A JSON object or a bare JSON boolean also works -- `{"occurred": true}`,
+`{"occurred": null}`, a bare `true` or `false`. The exit code must be 0, or the
+run is an error rather than a verdict and settles nothing. Case is ignored, and
+only the last non-empty line is read, so a probe may print diagnostics above its
+verdict.
+
+The separator is `=`, not `:`. A probe that prints `occurred:false` has not
+answered false: it has answered nothing, because that line is not one of the
+forms above, and the action stays pending. This is the shape a shell `echo` and
+most config formats suggest, so `reconcile` names the colon when it sees one
+rather than reporting generic unparseable output:
+
+```text
+send_invoice: probe printed 'occurred:false'; the verdict uses ':' where a
+probe prints '=' -- print occurred=false rather than 'occurred:false'. A
+probe's last stdout line must be occurred=true, occurred=false or
+occurred=unknown (a JSON object like {"occurred": true} also works)
+```
+
 A probe may also be one of the built-in evidence types, selected by `type`
 (issue #268). A spec with no `type` is a command probe, so an existing registry
 keeps working unchanged:
@@ -169,8 +205,8 @@ filesystem makes the command exit 20 with the finding named.
 ## hooks
 
 `continuum hooks install` writes host-side observation hooks into agent
-settings files (for example `.claude/settings.json`, `.gemini/settings.json`, or
-`.codex/hooks.json`).
+settings files (for example `.claude/settings.json`, `.gemini/settings.json`,
+`.codex/hooks.json`, or `.qwen/settings.json`).
 
 Supported clients (`CLIENT_PROFILES` in `src/continuum/clienthooks.py`):
 
@@ -179,6 +215,7 @@ Supported clients (`CLIENT_PROFILES` in `src/continuum/clienthooks.py`):
 | `claude-code` | `.claude/settings.json` | `SessionStart`, `PostToolUse`, `PreToolUse`, `PreCompact` | `Write|Edit|MultiEdit|NotebookEdit` | `*` |
 | `gemini` | `.gemini/settings.json` | `SessionStart`, `AfterTool`, `BeforeTool` | `write_file|replace` | `.*` |
 | `codex` | `.codex/hooks.json` | `SessionStart`, `PostToolUse`, `PreToolUse` | `^Bash$|^shell$` | `^Bash$|^shell$` |
+| `qwen-code` | `.qwen/settings.json` | `SessionStart`, `PostToolUse`, `PreToolUse`, `PreCompact` | `write_file|edit` | `*` |
 
 By default, `hooks install` configures up to three entries (depending on the
 client profile; event names and matchers below are Claude Code's, see the

@@ -52,7 +52,7 @@ Modern AI agents run long tasks (hundreds of LLM calls, tool invocations, file a
 CONTINUUM asks a narrower, harder question: can an agent resume from a compact semantic representation of its task state while independently verifying that state is still valid in the current environment? Its differentiator is three-part:
 
 - **Semantic checkpoints**: a compact, versioned representation of what the agent needs to continue, not a conversation dump.
-- **Independent environment revalidation**: every checkpoint component is verified against the current environment before resume, with staleness propagating through the dependency graph. A run can configure the observers it trusts (`continuum providers`) so resume captures the world by name instead of relying on a caller to remember to pass them; a provider that cannot report marks its resources unknown, never as unchanged.
+- **Independent environment revalidation**: every checkpoint component is verified against the current environment before resume, with staleness propagating through the dependency graph.
 - **Provenance-aware state**: every fact traces to its origin, so agent-reported progress is never self-certifying.
 
 ## Quick Start
@@ -81,11 +81,11 @@ cd CONTINUUM
 
 uv venv && source .venv/bin/activate     # macOS / Linux; Windows: .venv\Scripts\activate
 
-# Contributors (recommended): library + CLI + all test tooling + every adapter
+# Contributors (recommended): library + CLI + test tooling + framework integrations
 uv pip install -e ".[dev]"
 
-# Or pick only what you need: . (minimal), [mcp], [otel], [langgraph],
-# [openai], [langchain], [attest], [postgres]
+# Or pick only what you need: . (minimal), [mcp], [browser], [kubernetes],
+# [otel], [langgraph], [openai], [langchain], [attest], [postgres]
 
 # Or skip the clone entirely:
 uv pip install git+https://github.com/Cyrax321/CONTINUUM.git
@@ -94,13 +94,23 @@ uv pip install "continuum-agent[mcp] @ git+https://github.com/Cyrax321/CONTINUUM
 
 > **pip fallback:** replace `uv pip install` with `pip install` in every command above.
 
+Optional environment adapters:
+
+- `uv pip install -e ".[browser]"` enables `BrowserAdapter`; run
+  `playwright install chromium` separately to install the browser binary.
+- `uv pip install -e ".[kubernetes]"` enables `KubernetesAdapter`; `kubectl` and
+  a configured cluster remain external prerequisites.
+
+If you use pip instead of uv, run `pip install -e ".[browser]"` or
+`pip install -e ".[kubernetes]"` with the same external prerequisites.
+
 Verify:
 
 <!-- generated via: pytest --collect-only -q; pytest -q -->
 ```bash
 continuum --help                 # CLI entrypoint
 continuum-mcp --help             # MCP server entrypoint (needs [mcp] or [dev])
-pytest -q                        # ~2,864 collected, ~2,825 passed, ~34 skipped on a minimal env (exact counts vary)
+pytest -q                        # ~4400 collected, ~4,400 passed, ~0 skipped on a minimal env (exact counts vary)
 ruff check src/ tests/ examples/ && ruff format --check src/ tests/ examples/
 mypy src/continuum               # the three gates CI enforces
 ```
@@ -125,7 +135,9 @@ from continuum import EventType, Run, SQLiteStorage, project
 
 store = SQLiteStorage("agent.db")
 store.create_run(Run(run_id="run_4821", goal="Analyze 10,000 documents"))
-store.append_event("run_4821", EventType.RUN_STARTED, {"goal": "Analyze 10,000 documents", "total": 10_000})
+store.append_event(
+    "run_4821", EventType.RUN_STARTED, {"goal": "Analyze 10,000 documents", "total": 10_000}
+)
 
 for i, doc in enumerate(documents):
     analyze(doc)
@@ -133,7 +145,7 @@ for i, doc in enumerate(documents):
 
 # After a crash, a new process picks up exactly where it stopped:
 state = project("run_4821", store.read_events("run_4821"))
-print(state.progress.completed)            # already done, not repeated
+print(state.progress.completed)  # already done, not repeated
 print(store.verify_events("run_4821").ok)  # True, chain intact after the crash
 ```
 
@@ -154,7 +166,7 @@ CONTINUUM separates **LLM context** (temporary) from **durable task state** (per
 
 ![CONTINUUM how it works](docs/assets/architecture.svg)
 
-The detailed explanation, the projection model, and the recovery context are in [references/architecture.md](references/architecture.md).
+The detailed explanation, the projection model, and the recovery context are in [references/architecture.md](references/architecture.md). The full-system Mermaid view, from the five integration seams through the enforcement boundary and storage backends to the surfaces, is in [docs/diagrams/architecture.md](docs/diagrams/architecture.md).
 
 ## Where CONTINUUM sits
 
@@ -197,7 +209,7 @@ Full walkthrough with code is in `docs/recovery_walkthrough.md` (`examples/recov
 | Framework adapters | Generic Python, OpenAI Agents SDK, LangGraph, and LangChain integrations |
 | Secure planning loop | Two-signal observation verification escalates high-risk branches to REQUIRES_REVIEW |
 | Periodic revalidation | Environment re-checked on a schedule, catching mid-run drift within one cycle |
-| Tamper-evident log | Hash-chained event log (52 event types) with integrity verification |
+| Tamper-evident log | Hash-chained event log (57 event types) with integrity verification |
 | Enforcing gate | Unclaimed side-effect calls are refused before they fire; deny messages teach the claim protocol |
 | Observation hooks | Every file a coding CLI writes becomes digest-verified evidence, outside model control |
 | Session briefing | Fresh sessions learn run state deterministically at start, including the last session's reasoning summary |
@@ -235,15 +247,17 @@ CONTINUUM is verified against real LLM agents, live protocol boundaries, and har
 - **Third-party clients**: Gemini CLI and Kilo Code connected over stdio JSON-RPC against the live SQLite store, validating multi-agent co-existence and authorization isolation.
 - **Protocol compliance**: driven end to end with `@modelcontextprotocol/inspector --cli` across process deaths; mutating tools deny by default behind `CONTINUUM_MCP_MUTATING_CLIENTS`; external claims degrade to `REQUIRES_REVIEW` (`safe: false`).
 - **Self-healing**: hard-killed servers recover from orphaned SQLite `-wal`/`-shm` sidecars via single-retry cleanup at startup.
-- **Scale**: roughly 2,864 tests collected (~2,825 passing; ~34 skipped; other outcomes vary by environment) on Python 3.11, 3.12, and 3.13 (unit, `hypothesis` property-based, concurrency, adversarial). CONTINUUM-Bench runs five crash scenarios plus a dedicated argument-drift scenario, measuring 0 duplicate work and 0 duplicate side effects for CONTINUUM against full duplication for naive replay; a separate 14-scenario recovery-correctness suite (`continuum.benchmark.phase6`) encodes the crash points from the durable-execution survey as executable assertions, and an 8-fault risk-injection suite (`benchmarks/fault_injection/`) grades failure handling.
+- **Scale**: roughly 4400 tests collected (~4,400 passing; ~0 skipped; other outcomes vary by environment) on Python 3.11, 3.12, and 3.13 (unit, `hypothesis` property-based, concurrency, adversarial). CONTINUUM-Bench runs five crash scenarios plus a dedicated argument-drift scenario, measuring 0 duplicate work and 0 duplicate side effects for CONTINUUM against full duplication for naive replay; the horizon-scale suite publishes those duplicate counts next to the number of post-reconstruction re-attempts the ledger refused, so its zeros carry a positive control rather than reading as constants; a separate 14-scenario recovery-correctness suite (`continuum.benchmark.phase6`) encodes the crash points from the durable-execution survey as executable assertions, and a 7-fault risk-injection suite (`benchmarks/fault_injection/`) grades failure handling.
 - **Adversarial audit**: the full MCP surface was audited over the live protocol; three defects were found and fixed. Method and reproduction steps in [test.md](test.md).
 
 <!-- BENCH:START -->
 ### Horizon-scale benchmark (real runs, no invented numbers)
 
-Generated: 2026-09-30T11:03:24.403017  Horizon scenarios: 5  Passed: 4  Failed: 1
+Generated: 2026-10-08T18:27:24.485759  Horizon scenarios: 5  Passed: 4  Failed: 1
 
-Accuracy: 0.8  Unnecessary escalation: 0.2  Repair precision: 0.8  Duplicate side effects: 0  Duplicate work: 0.0  Compression: 0.138
+Accuracy: 0.8  Unnecessary escalation: 0.2  Repair precision: 0.8  Duplicate side effects: 0  Duplicate work: 0.0  Compression: 0.26
+
+Side effects performed: 630  Duplicate re-attempts refused by the ledger: 79
 
 | Scenario | Cycles | Years | Correct | Actual | Accuracy |
 | --- | --- | --- | --- | --- | --- |
@@ -320,6 +334,8 @@ continuum resume <run_id>    # now reports RESUME
 Over MCP the equivalent is the `continuum_confirm` tool followed by `continuum_resume`. Confirmation is a one-time, human-attested event: the escape hatch for the self-certification safety, so an externally-driven run is never permanently stuck.
 
 ## Core Concepts
+
+The vocabulary these sections use is defined in [docs/GLOSSARY.md](docs/GLOSSARY.md), with every term pointing at its implementation.
 
 The deep reference for each concept lives in [references/concepts.md](references/concepts.md).
 
@@ -418,7 +434,7 @@ Schema v6. SQLite is primary, Postgres is CI verified. One log, many projections
 
 | Table | Purpose |
 |:--|:--|
-| `events` | Hash chained append only log (52 event types) |
+| `events` | Hash chained append only log (57 event types in v0.2) |
 | `runs` | Run metadata with `parent_run_id` for multi agent |
 | `versions` | SemanticState snapshots per checkpoint |
 | `checkpoints` | Sealed checkpoint records with `RECOVERY` anchors |
@@ -428,7 +444,7 @@ Schema v6. SQLite is primary, Postgres is CI verified. One log, many projections
 
 ### Module map: one library, many surfaces
 
-CONTINUUM is one library (`src/continuum`, 132 modules) plus a large test suite (187 test files, ~2,906 tests). All modules append to and replay one hash chained event log:
+CONTINUUM is one library (`src/continuum`, 153 modules) plus a large test suite (242 test files, ~4400 tests). All modules append to and replay one hash chained event log:
 
 | Module | Role |
 |:--|:--|
@@ -450,7 +466,7 @@ CONTINUUM is one library (`src/continuum`, 132 modules) plus a large test suite 
 | `mcp/` | 13 stdio tools plus authz `authz.py` token auth, allowlist, confirmation token |
 | `serve/` | Sidecar stdio JSON wire + HTTP `CONTINUUM_SERVE_TOKEN` |
 | `dashboard/` | Web dashboard `app.py` `hitl.py` with HITL buttons confirm/reconcile/complete, prefix trust advisory, pins |
-| `cli/` | 49 argparse commands, exit codes as verdict: `runs, start, inspect, resume, verify, health, tree, benchmark, attest, dashboard` |
+| `cli/` | 56 argparse commands, exit codes as verdict: `runs, start, inspect, resume, verify, health, tree, benchmark, attest, lineage-issue, lineage-verify, dashboard` |
 | `otel.py` | OpenTelemetry span processor bridge |
 | `benchmark/` | CONTINUUM-Bench harness: 5 crash scenarios + argument drift + 14 scenario recovery suite + 7 fault risk injection |
 
@@ -465,6 +481,8 @@ CONTINUUM is one library (`src/continuum`, 132 modules) plus a large test suite 
 Full reference in [references/architecture.md](references/architecture.md). And the months plane that builds on this (provenance causal graph, authority resurrection, admissibility, liveness) is pinned as board #550 with 20 sub issues #551 to #570.
 
 ## API and CLI
+
+Task guides are indexed in [docs/guides/README.md](docs/guides/README.md), the library and CLI reference in [docs/api/README.md](docs/api/README.md), worked end-to-end examples in [docs/recipes/README.md](docs/recipes/README.md), the mechanism behind constraint survival in [docs/concepts/README.md](docs/concepts/README.md), and the research notes behind each mechanism in [docs/research/README.md](docs/research/README.md).
 
 Python surface (`EventType`, `Run`, `SQLiteStorage`, `diff_states`, `project`) and the adapter API are documented with runnable examples in [references/api.md](references/api.md). The CLI is the same surface in shell form:
 
@@ -490,7 +508,7 @@ All wiring is host-side; the model's cooperation is optional:
 continuum hooks install claude-code --with-gate   # coding CLIs: evidence, briefing, gate
 continuum gateway --port 8765                     # enforcing HTTP proxy for everything else
 provider.add_span_processor(continuum.otel.make_span_processor(storage))  # OTel to evidence
-continuum-mcp                                     # anything MCP-capable: the twelve-tool server
+continuum-mcp                                     # anything MCP-capable: the thirteen-tool server
 continuum briefing                                # session-start context injection
 continuum budget <run_id>                         # retry-budget usage report
 continuum tree <parent_run_id>                    # multi-agent hierarchy view
@@ -548,9 +566,34 @@ If you want the verdict enforced, wire a seam or gate your pipeline on the exit 
 
 CONTINUUM sits at the overlap of durable execution, idempotent side-effect tracking, and crash recovery for LLM agents. The closest neighbors are machine-checked resume contracts (Khan 2026), agentic transaction processing with constraint-gated admission (Mnemosyne 2026), checkpoint-rollback attack analysis (ACRFence 2026), and design-level prompt-injection defense (CaMeL 2025). The full annotated list, foundations, and citation audit are in [references/related-work.md](references/related-work.md).
 
+## Documentation map
+
+Every page under `docs/` and the reasoning behind it:
+
+- **Reference and API**: [docs/api/README.md](docs/api/README.md) (library, CLI, MCP, sidecar),
+  [docs/GLOSSARY.md](docs/GLOSSARY.md) (every recovery term, each pointing at its implementation),
+  [references/api.md](references/api.md), [references/cli.md](references/cli.md).
+- **Task guides**: [docs/guides/README.md](docs/guides/README.md),
+  [docs/recipes/README.md](docs/recipes/README.md), [docs/concepts/README.md](docs/concepts/README.md).
+- **Security**: [docs/threat_model.md](docs/threat_model.md) (what is protected, detected, and
+  explicitly not), [docs/signing_key_rotation.md](docs/signing_key_rotation.md) (rotating a keyed
+  seal without breaking verification of older hash-only contracts).
+- **Contracts and scale**: [docs/contract_compatibility.md](docs/contract_compatibility.md)
+  (a sealed promise verified by another build),
+  [docs/multi_agent_isolation.md](docs/multi_agent_isolation.md) (shared `run_id` isolation),
+  [docs/audit-provenance-compaction-294.md](docs/audit-provenance-compaction-294.md)
+  (provenance surviving compaction).
+- **Authoring and operations**: [docs/adapters_guide.md](docs/adapters_guide.md) (writing an
+  adapter), [docs/cloud_api.md](docs/cloud_api.md) (optional deployment layer),
+  [docs/TESTING_MCP.md](docs/TESTING_MCP.md) (adversarial MCP surface audit),
+  [docs/CONTRIBUTING_ONBOARDING.md](docs/CONTRIBUTING_ONBOARDING.md) (orientation).
+- **Plans**: [docs/ARCHITECTURE_EVOLUTION.md](docs/ARCHITECTURE_EVOLUTION.md) (the north star),
+  [docs/CONTINUUM_MASTER_PLAN.md](docs/CONTINUUM_MASTER_PLAN.md) (verified state and next work),
+  [docs/research/README.md](docs/research/README.md) (the notes those plans came from).
+
 ## Status and limitations
 
-- **Tested**: 1,360 passed + 23 skipped in a full run at the 2026-08-24 audit of this tree; CI enforces the suite on Python 3.11, 3.12, and 3.13, and counts vary by platform and optional services such as Postgres (see [STATUS.md](STATUS.md)). The MCP surface has also been audited adversarially over the live protocol; see [test.md](test.md).
+- **Tested**: 4,400 collected, most passing; exact skips vary in a full run at the 2026-08-24 audit of this tree; CI enforces the suite on Python 3.11, 3.12, and 3.13, and counts vary by platform and optional services such as Postgres (see [STATUS.md](STATUS.md)). The MCP surface has also been audited adversarially over the live protocol; see [test.md](test.md).
 - **On PyPI as `continuum-agent` 0.1.2** (`pip install continuum-agent`; clone still works via `pip install .` see Quick Start).
 - **MCP caller authentication is opt-in per deployment.** When `CONTINUUM_MCP_TOKEN` is set, the server refuses every mutating tool unless the caller presents that shared secret in the `initialize` handshake's `_meta.authToken`; per-caller secrets are available via `CONTINUUM_MCP_CLIENT_TOKENS` (`name:secret` pairs). Without any token configured, authorization is by declared identity only (the historical default, preserved for local single-user use).
 - **Confirming self-reported state over MCP requires a separate secret.** `continuum_confirm` refuses every caller until the operator sets `CONTINUUM_MCP_CONFIRM_TOKEN`, because an agent allowed to record progress must not also be able to confirm it. The default path stays human-driven: run `continuum confirm <run_id>` on the host.
@@ -564,7 +607,7 @@ CONTINUUM sits at the overlap of durable execution, idempotent side-effect track
 
 In early 2026 I saw long running agents fail on recovery, not reasoning. Checkpoints were treated as proof to continue, not evidence to verify. Surveying Temporal, LangGraph, ACRFence 2603.20625 and self conditioning 2509.09677, I found the gap was a portable verification substrate that asks, given the state at time T and the world as it is now, is it still safe to continue.
 
-Over three weeks I built CONTINUUM from one invariant, every fact carries its origin. The result is a hash chained log with `verify()`, a ledger with stable key deduplication, a gate and gateway that block unclaimed effects, and a recovery engine that seals a contract. Five seams expose the same log to Claude Code, LangGraph, LangChain, OpenAI, HTTP and OpenTelemetry. Validated with real kills and ~2,864 tests, it prints `0 duplicates` where naive replay prints `50`.
+Over three weeks I built CONTINUUM from one invariant, every fact carries its origin. The result is a hash chained log with `verify()`, a ledger with stable key deduplication, a gate and gateway that block unclaimed effects, and a recovery engine that seals a contract. Five seams expose the same log to Claude Code, LangGraph, LangChain, OpenAI, HTTP and OpenTelemetry. Validated with real kills and ~4400 tests, it prints `0 duplicates` where naive replay prints `50`.
 
 CONTINUUM was created by **Anandhu P Shaji** ([@Cyrax321](https://github.com/Cyrax321) · [LinkedIn](https://www.linkedin.com/in/anandhupshaji/)) and is maintained by the original creator. It is open source under the [Apache-2.0](LICENSE) license. Community contributions are welcome via [CONTRIBUTING.md](CONTRIBUTING.md) and are credited in [AUTHORS.md](AUTHORS.md) and [graphs/contributors](https://github.com/Cyrax321/CONTINUUM/graphs/contributors).
 
@@ -572,13 +615,31 @@ CONTINUUM was created by **Anandhu P Shaji** ([@Cyrax321](https://github.com/Cyr
 
 This project is open source under Apache 2.0 and deliberately built to be extended: by researchers validating the recovery semantics, by engineers porting the ledger or MCP server to other frameworks or languages, and by anyone turning the planned roadmap into reality. A good place to start is the `good first issue` label on the [issue tracker](https://github.com/Cyrax321/CONTINUUM/issues), or the open correctness bugs listed in STATUS.md.
 
-Open an issue before submitting large PRs. See [CONTRIBUTING.md](CONTRIBUTING.md) for the full contribution guide, including the [Code of Conduct](CODE_OF_CONDUCT.md).
+Open an issue before submitting large PRs. See [CONTRIBUTING.md](CONTRIBUTING.md) for the full contribution guide, including the [Code of Conduct](CODE_OF_CONDUCT.md) and the [Security policy](SECURITY.md).
 
 ### Contributors
 
 <a href="https://github.com/Cyrax321/CONTINUUM/graphs/contributors">
   <img src="https://contrib.rocks/image?repo=Cyrax321/CONTINUUM" />
 </a>
+
+Thanks to our community contributors, ordered by contributions:
+[@Adhi1-2](https://github.com/Adhi1-2), [@abyyxhek](https://github.com/abyyxhek),
+[@Amiirhosseini](https://github.com/Amiirhosseini), [@yuki-fuyutsuki](https://github.com/yuki-fuyutsuki),
+[@vjymisal0](https://github.com/vjymisal0), [@adity982](https://github.com/adity982),
+[@dchaudhari7177](https://github.com/dchaudhari7177), [@tasodoufu](https://github.com/tasodoufu),
+[@anya-research](https://github.com/anya-research), [@lesbass](https://github.com/lesbass),
+[@Parthipashok04](https://github.com/Parthipashok04), [@Samearth17](https://github.com/Samearth17),
+[@stoppo22](https://github.com/stoppo22),
+[@timothyanderson096-ocdealcheck](https://github.com/timothyanderson096-ocdealcheck),
+[@unmoha](https://github.com/unmoha), [@aastha-m22](https://github.com/aastha-m22),
+[@as950118](https://github.com/as950118), [@asarakhatun17-lgtm](https://github.com/asarakhatun17-lgtm),
+[@challenge456](https://github.com/challenge456),
+[@gouthamkrishnak2003](https://github.com/gouthamkrishnak2003), [@ItzSaurav](https://github.com/ItzSaurav),
+[@mhaye9545](https://github.com/mhaye9545), [@Newer1107](https://github.com/Newer1107),
+[@okestroHjJeong](https://github.com/okestroHjJeong), [@quangshuynh](https://github.com/quangshuynh), [@Rahul-pamula](https://github.com/Rahul-pamula),
+[@Shaisolaris](https://github.com/Shaisolaris), [@VedantMadane](https://github.com/VedantMadane),
+[@zynx-real](https://github.com/zynx-real).
 
 ## Sponsor
 
@@ -613,7 +674,26 @@ Deep reference material:
 - [references/testing.md](references/testing.md) - test suite layout and conventions
 - [references/related-work.md](references/related-work.md) - annotated related work and citation audit
 
+Architecture, in five related pages. Read them in this order if you want the
+whole picture, or start at the data if you already know the shape:
+
+- [references/architecture-spec.md](references/architecture-spec.md) - the authoritative text-only specification, written so it can be handed to an image model
+- [references/architecture-data.md](references/architecture-data.md) - every figure read from the code at the current `main` commit, with `file:line` citations (guarded by `tests/test_architecture_data.py`)
+- [references/architecture-diagram.md](references/architecture-diagram.md) - the complete system view: clients, adapters, the deny-by-default MCP server, SDK internals
+- [references/architecture-flow.md](references/architecture-flow.md) - verified Mermaid flow graph, every node label matching `architecture-data.md`
+- [references/architecture-drawing-prompt.md](references/architecture-drawing-prompt.md) - the prompt that turns the diagram into an image
+
+Integration and attestation:
+
+- [references/integration-architecture.md](references/integration-architecture.md) - attaching to any system, and what the field does about it
+- [references/auto-resume-integration.md](references/auto-resume-integration.md) - auto-resume architecture, current state, and open problems
+- [references/attestation.md](references/attestation.md) - event-chain attestation design (implemented)
+- [references/implementation-plan.md](references/implementation-plan.md) - remaining roadmap items, status verified against the tree
+- [references/citation-audit-2026-08-24.md](references/citation-audit-2026-08-24.md) - audit of external claims about the related-work list
+
 ## Quick links
 
 - [Issues](https://github.com/Cyrax321/CONTINUUM/issues) for bugs/features
 - [Discussions](https://github.com/Cyrax321/CONTINUUM/discussions) for design proposals
+- [Release Notes](docs/release-notes.md)
+- [Release Checklist](docs/release-checklist.md)

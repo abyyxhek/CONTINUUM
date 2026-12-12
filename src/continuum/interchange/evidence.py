@@ -66,6 +66,7 @@ class EvidencePrimitive(BaseModel):
     timestamp: str
     payload: dict[str, Any]
     signature_inputs: dict[str, Any]
+    total: int | None = None
 
     def content(self) -> dict[str, Any]:
         """Return the canonical fields represented by this primitive."""
@@ -78,6 +79,7 @@ class EvidencePrimitive(BaseModel):
             "timestamp": self.timestamp,
             "payload": self.payload,
             "signature_inputs": self.signature_inputs,
+            "total": self.total,
         }
 
     def digest(self) -> str:
@@ -382,7 +384,8 @@ def export_evidence(storage: Storage, run_id: str) -> list[EvidencePrimitive]:
         primitives.append(EvidencePrimitive.for_checkpoint(cp, sequence=seq, prev_hash=prev_hash))
         prev_hash = cp.integrity_hash
 
-    return primitives
+    total = len(primitives)
+    return [p.model_copy(update={"total": total}) for p in primitives]
 
 
 def verify_export(primitives: Sequence[EvidencePrimitive | Mapping[str, Any]]) -> bool:
@@ -397,12 +400,17 @@ def verify_export(primitives: Sequence[EvidencePrimitive | Mapping[str, Any]]) -
     (for events) or is present for checkpoints, and prev_hash links are
     correct. Used in tests to prove truncation is detectable.
     """
+    prim_list = list(primitives)
+    n = len(prim_list)
     prev: str | None = None
-    for i, prim in enumerate(primitives, start=1):
+    for i, prim in enumerate(prim_list, start=1):
         p = prim.model_dump() if isinstance(prim, EvidencePrimitive) else dict(prim)
         if p.get("sequence") != i:
             return False
         if p.get("prev_hash") != prev:
+            return False
+        total = p.get("total")
+        if total is not None and total != n:
             return False
         # Recompute event hash where possible.
         sig = p.get("signature_inputs")
@@ -414,14 +422,30 @@ def verify_export(primitives: Sequence[EvidencePrimitive | Mapping[str, Any]]) -
             except Exception:
                 return False
             if p.get("content_hash") != recomputed:
-                # For checkpoint primitives that were not event-backed, the
-                # content_hash is the checkpoint's integrity_hash, not the
-                # stable_hash of signature_inputs. In that case, we accept
-                # the stored hash as long as prev links hold; the checkpoint's
-                # own verify() would be used. We only enforce the event case
-                # where event_id is present and type is not checkpoint-only.
-                # To keep it simple, we require the hash to match the stored
-                # event hash which we already have; if it doesn't, it's tampered.
+                return False
+            # Cross-check readable duplicates against hashed copy.
+            if "run_id" in sig and p.get("run_id") != sig.get("run_id"):
+                return False
+            if "sequence" in sig and p.get("sequence") != sig.get("sequence"):
+                return False
+            if "source" in sig and p.get("origin") != sig.get("source"):
+                return False
+            expected_ts = sig.get("timestamp", sig.get("created_at"))
+            if "timestamp" in sig or "created_at" in sig:
+                try:
+                    from datetime import datetime as _dt
+                    if _dt.fromisoformat(str(p.get("timestamp")).replace("Z", "+00:00")) != _dt.fromisoformat(str(expected_ts).replace("Z", "+00:00")):
+                        return False
+                except Exception:
+                    if p.get("timestamp") != expected_ts:
+                        return False
+            if "payload" in sig and p.get("payload") != sig.get("payload"):
+                return False
+            if "event_id" in sig and p.get("event_id") != sig.get("event_id"):
+                return False
+            if "type" in sig and p.get("event_type") != sig.get("type"):
+                return False
+            if "prev_hash" in sig and p.get("prev_hash") != sig.get("prev_hash"):
                 return False
         prev = p.get("content_hash")
     return True

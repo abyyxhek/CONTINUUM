@@ -265,7 +265,13 @@ def derive(storage: Storage, edit_point: EditPoint) -> DerivationResult:
             if approval_id:
                 granted.pop(str(approval_id), None)
         elif current_key is not None:
-            action = Action.model_validate(event.payload["action"])
+            raw_action = event.payload.get("action") if isinstance(event.payload, Mapping) else None
+            if not isinstance(raw_action, dict):
+                continue
+            try:
+                action = Action.model_validate(raw_action)
+            except Exception:
+                continue
             track = slots.get(current_key)
             slots[current_key] = _SlotTrack(
                 first_seq=track.first_seq if track else event.sequence,

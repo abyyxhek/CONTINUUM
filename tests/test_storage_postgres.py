@@ -18,8 +18,9 @@ import pytest
 from continuum.actions import ActionLedger
 from continuum.checkpoint import CheckpointManager
 from continuum.events import EventType
-from continuum.models import Action, ActionStatus, Origin, Run, RunStatus
-from continuum.storage.base import ConcurrentWriteError, CorruptedRecord, RunNotFound
+from continuum.models import Action, ActionStatus, Origin, Run, RunStatus, utcnow
+from continuum.storage.base import ConcurrentWriteError, RunNotFound
+from continuum.storage.blob import is_offload_descriptor
 from continuum.storage.postgres import PostgresStorage
 
 DSN = os.environ.get("CONTINUUM_TEST_POSTGRES_DSN")
@@ -491,6 +492,77 @@ def test_pg_action_index_drift_stays_zero_with_non_action_events_between_actions
     assert {k: v for k, (_, v) in canonical.items()} == stored
 
 
+def test_pg_action_index_covers_an_offloaded_sealed_event(tmp_path: Path) -> None:
+    """An offloaded ACTION_* event keeps its index row through import (#1923).
+
+    ``append_sealed`` used to index the blob descriptor instead of the action
+    it describes, so a run exported through ``extend_events`` lost the
+    cross-run idempotency row for any action oversized enough to offload -- the
+    sibling of the SQLite gap, in the second engine.
+    """
+    import psycopg
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+    blobs = tmp_path / "blobs"
+    stores: list[tuple[PostgresStorage, str]] = []
+
+    def throwaway() -> PostgresStorage:
+        name = f"iso_{os.getpid()}_{next(_iso_counter)}"
+        admin = psycopg.connect(DSN, autocommit=True)
+        try:
+            admin.execute(f'CREATE DATABASE "{name}"')
+        finally:
+            admin.close()
+        params = conninfo_to_dict(DSN)
+        params["dbname"] = name
+        store = PostgresStorage(
+            make_conninfo(**params),
+            storage_dir=blobs,
+            payload_offload_bytes=50,
+        )
+        stores.append((store, name))
+        return store
+
+    try:
+        store_a = throwaway()
+        make_run(store_a, "pg_sealed", "export an offloaded action")
+        event = store_a.append_event(
+            "pg_sealed",
+            EventType.ACTION_RECORDED,
+            {
+                "key": "action:id:pg77",
+                "action": Action(
+                    action_id="act_pg",
+                    run_id="pg_sealed",
+                    action_type="shell",
+                    arguments={"cmd": "echo " + "z" * 200},
+                    status=ActionStatus.STARTED,
+                    created_at=utcnow(),
+                ).model_dump(mode="json"),
+            },
+        )
+        assert is_offload_descriptor(event.payload)
+        exported = list(store_a.read_events("pg_sealed", rehydrate=False))
+
+        store_b = throwaway()  # same blob dir, as on a shared host
+        store_b.create_run(Run(run_id="pg_sealed", goal="import"))
+        store_b.extend_events(exported)
+
+        found = store_b.foreign_action("action:id:pg77", exclude_run="other_run")
+        assert found is not None
+        assert found.action_id == "act_pg"
+        assert store_b.action_index_drift() == 0
+        assert store_b.rebuild_action_index() == 0
+    finally:
+        for store, name in stores:
+            store.close()
+            admin = psycopg.connect(DSN, autocommit=True)
+            try:
+                admin.execute(f'DROP DATABASE IF EXISTS "{name}"')
+            finally:
+                admin.close()
+
+
 def test_pg_action_index_stays_clean_after_a_rebuild_and_further_appends(
     isolated_storage: PostgresStorage,
 ) -> None:
@@ -690,3 +762,68 @@ def test_pg_action_index_drift_skips_malformed_json_payload(
     assert result["archived"] >= 1
     assert any(e.type is EventType.EVENT_LOG_ANCHORED for e in storage.read_events("pg_anchor"))
     assert storage.verify_events("pg_anchor").ok, "chain must still verify after a safe compact"
+
+
+def test_pg_verify_accounts_for_the_archived_prefix(storage: PostgresStorage) -> None:
+    """Issue #1814, Postgres twin of the SQLite regression in
+    tests/test_compaction.py: verify_events counted only live rows in
+    ``checked`` and seeded ``trusted_through`` at 0, so the report
+    understated the audit on a compacted run and one bad live row discarded
+    a fully verified archive prefix."""
+    run_id = f"pg_1814_{next(_iso_counter)}"
+    make_run(storage, run_id)
+    for i in range(10):
+        storage.append_event(run_id, EventType.TASK_UPDATED, {"task": f"t_{i}"})
+    storage.compact_run(run_id, through_sequence=5)
+
+    archived = list(storage.read_archived_events(run_id))
+    live = list(storage.read_events(run_id))
+    assert [e.sequence for e in archived] == [1, 2, 3, 4, 5]
+
+    clean = storage.verify_events(run_id)
+    assert clean.ok, [v.kind for v in clean.violations]
+    assert clean.checked == len(archived) + len(live)
+    assert clean.trusted_through[run_id] == live[-1].sequence
+
+    # Tamper with the first live row: the archive verified in full, so
+    # trusted_through must keep it instead of collapsing to 0.
+    storage._connection.execute(
+        f"UPDATE events SET hash = 'bad_hash' WHERE run_id = '{run_id}' "
+        f"AND sequence = (SELECT MIN(sequence) FROM events WHERE run_id = '{run_id}')"
+    )
+    tampered = storage.verify_events(run_id)
+
+    assert tampered.ok is False
+    assert any(v.kind == "TAMPERED_CONTENT" for v in tampered.violations)
+    assert tampered.checked == len(archived) + len(live)
+    assert tampered.trusted_through[run_id] == archived[-1].sequence
+
+
+def test_postgres_atomic_claim_concurrency(storage: PostgresStorage) -> None:
+    """Concurrent claims on PostgreSQL produce at most one winner via advisory lock."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from continuum.actions.ledger import LedgerError
+    from continuum.models import UnknownSideEffect
+
+    make_run(storage, "pg_atomic", "atomic claim verification")
+
+    def claim(i: int) -> str:
+        ledger = ActionLedger(storage, "pg_atomic")
+        try:
+            outcome = ledger.claim("charge.pg", {"cents": 9900}, key="k_pg")
+            if outcome.fresh:
+                try:
+                    ledger.complete(outcome.key, result={"tx": f"pg-{i}"})
+                    return "proceed"
+                except LedgerError:
+                    return "ambiguous"
+            return "dedup"
+        except (UnknownSideEffect, LedgerError):
+            return "ambiguous"
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        outcomes = list(pool.map(claim, range(16)))
+
+    assert outcomes.count("proceed") <= 1
+    assert set(outcomes) <= {"proceed", "dedup", "ambiguous"}

@@ -23,7 +23,7 @@ jobs:
     outputs:
       docs-only: ${{ steps.check.outputs.docs-only }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
       - id: check
@@ -49,21 +49,21 @@ jobs:
         python-version: ["3.11", "3.12", "3.13"]
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
 
       # Docs-only short-circuit: the job must still report a conclusion so
       # required per-version contexts do not pend forever (a fully skipped
       # matrix posts no check runs at all). Heavy steps stand down instead.
       - name: Set up Python ${{ matrix.python-version }}
         if: needs.detect.outputs.docs-only != 'true'
-        uses: actions/setup-python@v7.0.0
+        uses: actions/setup-python@v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
 
       - name: Install dev dependencies
         if: needs.detect.outputs.docs-only != 'true'
-        run: pip install -e ".[dev]"
+        run: pip install -e ".[dev,otel]"
 
       # Issue #281: the PowerShell launcher must work from a fresh clone,
       # which on this runner means no .venv. uv is present on GitHub
@@ -110,10 +110,10 @@ jobs:
           --health-retries 10
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v7.0.0
+        uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.12"
           cache: pip
@@ -135,7 +135,7 @@ jobs:
           --tb=short -q --cov=continuum.storage.postgres --cov-report=xml --cov-report=term-missing
 
       - name: Upload coverage report
-        uses: codecov/codecov-action@v7.0.0
+        uses: codecov/codecov-action@v7.1.1
         with:
           files: coverage.xml
           fail_ci_if_error: false
@@ -147,10 +147,10 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v7.0.0
+        uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.12"
           cache: pip
@@ -161,10 +161,10 @@ jobs:
       - name: Ruff - lint
         # Issue #1118: scripts/ and demo-run/ were the last Python
         # directories outside every lint gate.
-        run: ruff check src/ tests/ examples/ scripts/ demo-run/
+        run: ruff check src/ tests/ examples/ scripts/ demo-run/ benchmarks/
 
       - name: Ruff - format check
-        run: ruff format --check src/ tests/ examples/ scripts/ demo-run/
+        run: ruff format --check src/ tests/ examples/ scripts/ demo-run/ benchmarks/
 
       - name: mypy, strict type-check
         run: mypy src/continuum
@@ -183,12 +183,12 @@ jobs:
     steps:
       # persist-credentials: false keeps the GITHUB_TOKEN out of the local git
       # config; nothing in this job talks to git after checkout.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v7.0.0
+        uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.12"
           cache: pip
@@ -209,7 +209,7 @@ jobs:
           "$BIN/continuum-mcp" --help
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v7.0.1
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: dist-main
           path: dist/
@@ -224,13 +224,13 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
         python-version: ["3.11", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
       - uses: actions/download-artifact@v8
         with:
           name: dist-main
           path: dist/
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v7.0.0
+        uses: actions/setup-python@v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip

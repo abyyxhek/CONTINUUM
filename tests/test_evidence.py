@@ -180,6 +180,45 @@ def test_failed_span_does_not_settle_as_not_occurred(db: str, tmp_path: Path) ->
         assert probe.resolve(action) is None
 
 
+def test_otel_span_settles_from_completed_span_after_earlier_failed_span(
+    db: str, tmp_path: Path
+) -> None:
+    """A retried tool call whose completed span follows a failed one settles.
+
+    Issue #1784: OtelSpanReconciler stopped at the first matching span of
+    either kind, so a failed attempt followed by a successful retry returned
+    None at the failure and never saw the completed span that proved the effect.
+    """
+    target = tmp_path / "out.txt"
+    claim(db, "write_file", target)
+    with SQLiteStorage(db) as store:
+        # First attempt failed.
+        record_span(
+            store,
+            "execute_tool",
+            {"gen_ai.tool.name": "write_file", "file_path": str(target)},
+            ok=False,
+            span_id="span_fail",
+        )
+        # Second attempt succeeded.
+        record_span(
+            store,
+            "execute_tool",
+            {"gen_ai.tool.name": "write_file", "file_path": str(target)},
+            ok=True,
+            span_id="span_success",
+            trace_id="trace_success",
+        )
+
+    probe = OtelSpanReconciler(SQLiteStorage(db), "run_1")
+    with SQLiteStorage(db) as store:
+        action = ActionLedger(store, "run_1").pending()[0]
+        resolution = probe.resolve(action)
+        assert resolution is not None
+        assert resolution.occurred is True
+        assert "span_success" in resolution.note
+
+
 # --- AC2: artifact_check proves absence ----------------------------------- #
 
 
@@ -450,3 +489,40 @@ def test_adapter_reads_the_action_from_stdin(tmp_path: Path) -> None:
     )
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout.strip().splitlines()[-1] == "occurred=true"
+
+
+def test_stat_mtime_is_utc_aware(tmp_path: Path) -> None:
+    """_stat records mtime as an explicit UTC ISO-8601 timestamp with timezone (#1930)."""
+    import os
+    import time
+    from datetime import UTC, datetime
+
+    from continuum.evidence import _stat
+
+    target = tmp_path / "test_artifact.txt"
+    target.write_text("content", encoding="utf-8")
+    os.utime(target, (1767225600, 1767225600))
+
+    if hasattr(time, "tzset"):
+        original_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "EST+05EDT,M3.2.0,M11.1.0"
+        time.tzset()
+        try:
+            stat_result = _stat(str(target))
+        finally:
+            if original_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = original_tz
+            time.tzset()
+    else:
+        stat_result = _stat(str(target))
+
+    assert stat_result is not None
+    assert stat_result["bytes"] == len("content")
+    mtime_str = stat_result["mtime"]
+    assert "+00:00" in mtime_str or mtime_str.endswith("Z")
+
+    parsed_dt = datetime.fromisoformat(mtime_str)
+    assert parsed_dt.tzinfo is not None
+    assert parsed_dt == datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)

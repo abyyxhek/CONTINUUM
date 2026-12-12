@@ -44,19 +44,14 @@ if TYPE_CHECKING:
 from continuum.actions.ledger import ActionLedger
 from continuum.analysis.depends import DependencyGraph as SourceDependencyGraph
 from continuum.checkpoint.manager import CheckpointManager, RestoredRun
-from continuum.environment.config import (
-    ProviderConfig,
-    ProviderDiagnostic,
-    ProviderRegistry,
-    config_from_events,
-    resolve_and_capture,
-)
 from continuum.environment.diff import EnvironmentDiff
-from continuum.events import EventType
+from continuum.events import Event, EventType
 from continuum.gate import collect_consumed_authorities
 from continuum.models import (
     Action,
     ActionStatus,
+    Component,
+    ComponentValidationEntry,
     EnvironmentSnapshot,
     Origin,
     RecoveryContract,
@@ -64,6 +59,7 @@ from continuum.models import (
     RecoverySafety,
     SemanticState,
     StateStatus,
+    StateValidationResult,
 )
 from continuum.plugins import Registry, ValidationRule
 from continuum.recovery.contract import build_contract
@@ -73,7 +69,7 @@ from continuum.recovery.planner import RepairPlan, plan_repairs
 from continuum.recovery.rules import active_rules, apply_rule_findings, run_validation_rules
 from continuum.recovery.summary import build_informed_retry
 from continuum.state.validator import StateValidator, ValidationOutcome, check_admissibility
-from continuum.storage.base import Storage
+from continuum.storage.base import CorruptedRecord, Storage
 
 __all__ = ["RecoveryEngine", "RecoveryDecision", "SEVERITY"]
 
@@ -140,11 +136,6 @@ class RecoveryDecision:
     #: events plus current failure signals, or None when there is no history.
     #: Informational only; presence never changes mode or safety.
     informed_retry: dict[str, Any] | None = None
-    #: Per-provider outcomes from the run's configured providers (issue #762),
-    #: empty when the caller supplied the environment or the run configures
-    #: none. A non-empty entry is evidence, not a mode: an unavailable provider
-    #: already degrades validation through the UNKNOWN resources it produced.
-    provider_diagnostics: tuple[ProviderDiagnostic, ...] = ()
 
     @property
     def state(self) -> SemanticState:
@@ -260,7 +251,10 @@ class RecoveryEngine:
         *,
         validator: StateValidator | None = None,
         strict_unknown: bool = True,
-        providers: ProviderRegistry | None = None,
+        validation_rules: Iterable[ValidationRule] | None = None,
+        registry: Registry | None = None,
+        ledger: RecoveryLedger | None = None,
+        dependency_budgets: Mapping[str, Any] | None = None,
     ) -> None:
         """Build an engine.
 
@@ -279,11 +273,23 @@ class RecoveryEngine:
         self.validator = validator or StateValidator(strict_unknown=strict_unknown)
         self.strict_unknown = strict_unknown
         self.ledger = ledger
+        self._ledger = ledger
         self.dependency_budgets = dependency_budgets
         self._manager = CheckpointManager(storage)
-        #: Providers a configuration may resolve by name. Built-ins need no
-        #: registration; this is how a CallableProvider becomes discoverable.
-        self.providers = providers or ProviderRegistry()
+        self._validation_rules: tuple[object, ...] = tuple(validation_rules or ())
+        if registry is not None:
+            registered = tuple(
+                service
+                for service in registry.all_matching(ValidationRule)
+                if isinstance(service, ValidationRule)
+            )
+            self._validation_rules = (*self._validation_rules, *registered)
+        # Optional (issue #744): a recovery ledger to read the attempt budget
+        # from. Absent it, contracts carry no budget line and every decision is
+        # byte-identical to before. Present, it is only ever read here: spending
+        # the allowance is the caller's job (a resume attempt), not the
+        # assessment's, so assess stays free of side effects.
+        self._ledger = ledger
 
     def assess(
         self,
@@ -294,7 +300,9 @@ class RecoveryEngine:
         replay: bool = True,
         scope: Iterable[str] | None = None,
         source_graph: SourceDependencyGraph | None = None,
-        provider_config: ProviderConfig | None = None,
+        validation_rules: Iterable[ValidationRule] | None = None,
+        ledger: RecoveryLedger | None = None,
+        dependency_budgets: Mapping[str, Any] | None = None,
     ) -> RecoveryDecision:
         """Decide how ``run_id`` may resume, without changing anything.
 
@@ -350,33 +358,93 @@ class RecoveryEngine:
         # gain.
         try:
             archive_aware_events = self.storage.read_all_events(run_id)
+        except CorruptedRecord as exc:
+            # A damaged log still gets an advisory verdict (#1907): fold the
+            # clean prefix and let the INVALID state below force the verdict.
+            # These scans can only lose evidence, never downgrade it.
+            archive_aware_events = self._events_tolerant_to_corruption(run_id, exc)
         except Exception:
             archive_aware_events = self.storage.read_events(run_id)
-
-        # Discoverable providers (issue #762): when the caller did not hand over
-        # a current environment, consult the run's configured providers instead,
-        # so a run that registered a world-observer is validated by it at resume
-        # without anyone having to remember to pass it in. An unconfigured run
-        # records no configuration event and keeps today's behaviour exactly.
-        provider_diagnostics: tuple[ProviderDiagnostic, ...] = ()
-        if current_environment is None:
-            config = (
-                provider_config
-                if provider_config is not None
-                else config_from_events(archive_aware_events)
-            )
-            if config is not None and config.specs:
-                captured = resolve_and_capture(run_id, config, registry=self.providers)
-                current_environment = captured.snapshot
-                provider_diagnostics = captured.diagnostics
-
-        for _ev in archive_aware_events:
+        for _ev in sorted(archive_aware_events, key=lambda event: event.sequence):
+            if _ev.type in (
+                EventType.CONSTRAINT_PINNED,
+                EventType.CONSTRAINT_PIN_DROPPED,
+                EventType.CONSTRAINT_RETRACTED,
+            ):
+                confirmed_components.discard("pin")
+                confirmed_components.discard("constraints")
+                pin_id = _ev.payload.get("constraint_id") if isinstance(_ev.payload, dict) else None
+                if pin_id:
+                    confirmed_components.discard(str(pin_id).strip().lower())
+                continue
+            if _ev.type is EventType.CONSTRAINT_PINS_VERIFIED:
+                # A failed verification clears earlier pin confirmations: the
+                # operator approved the prior audit, not this failed one.
+                payload = (
+                    _ev.payload
+                    if isinstance(_ev.payload, dict)
+                    else (_ev.payload.model_dump() if hasattr(_ev.payload, "model_dump") else {})
+                )
+                if payload.get("verified") is False:
+                    confirmed_components.discard("pin")
+                    confirmed_components.discard("constraints")
+                    for pin_id in payload.get("unverified", []):
+                        if isinstance(pin_id, str):
+                            confirmed_components.discard(pin_id.strip().lower())
+                continue
             if _ev.type is not EventType.REVIEW_CONFIRMED:
                 continue
             # Only human confirmations clear self-certification; an agent
             # must not be able to confirm its own work (issue #201).
             if _ev.source != Origin.HUMAN:
                 continue
+
+            # A confirmation covers the registry digest it was recorded
+            # against: if the operator changed a predicate afterwards, the old
+            # confirmation must not mask the new mismatch.
+            conf_reg_digest = (
+                _ev.payload.get("registry_digest") if isinstance(_ev.payload, dict) else None
+            )
+            if conf_reg_digest:
+                from continuum.security.constraints import load_constraints_or_none
+
+                try:
+                    curr_reg = load_constraints_or_none(asserted_by=Origin.DETERMINISTIC)
+                except Exception:
+                    curr_reg = None
+                conf_pred_digests = (
+                    _ev.payload.get("predicate_digests") if isinstance(_ev.payload, dict) else None
+                )
+                if curr_reg is not None and curr_reg.digest != conf_reg_digest:
+                    # The registry changed after this confirmation, so it only
+                    # covers components whose predicate digest still matches.
+                    raw_scope = _ev.payload.get("components") or _ev.payload.get("scope")
+                    if isinstance(raw_scope, (list, tuple, set)):
+                        for _c in raw_scope:
+                            if not (isinstance(_c, str) and _c.strip()):
+                                continue
+                            name = _c.strip().lower()
+                            # Pin/constraints confirmations are invalidated by a
+                            # registry change; goal/progress and any other
+                            # non-constraint component survive (issue #1967).
+                            if name in ("pin", "constraints"):
+                                continue
+                            spec = curr_reg.get(_c)
+                            if spec is not None:
+                                # Keep a constraint id whose predicate digest
+                                # still matches; drop it when it changed.
+                                if (
+                                    conf_pred_digests
+                                    and conf_pred_digests.get(_c) == spec.digest
+                                ):
+                                    confirmed_components.add(name)
+                            else:
+                                confirmed_components.add(name)
+                    else:
+                        # No explicit scope: keep the default non-pin components.
+                        confirmed_components.update(["goal", "progress"])
+                    continue
+
             raw_scope = _ev.payload.get("components")
             if raw_scope is None:
                 raw_scope = _ev.payload.get("scope")
@@ -407,9 +475,18 @@ class RecoveryEngine:
         )
 
         action_ledger = ActionLedger(self.storage, run_id)
+        unreadable_ledger: CorruptedRecord | None = None
+        try:
+            folded_actions: Sequence[Action] = action_ledger.all()
+        except CorruptedRecord as exc:
+            # The ledger cannot be folded on a damaged log (#1907): treat every
+            # side effect as unenumerated rather than as resolved, the same
+            # floor-not-overwrite rule the consumed-authority branch applies.
+            folded_actions = ()
+            unreadable_ledger = exc
         all_uncertain = tuple(
             a
-            for a in action_ledger.all()
+            for a in folded_actions
             if a.status
             in (ActionStatus.UNKNOWN, ActionStatus.STARTED, ActionStatus.REQUIRES_REVIEW)
         )
@@ -445,11 +522,10 @@ class RecoveryEngine:
             if broken.status is StateStatus.INVALID and broken.unprojectable_at_sequence is not None
             else None
         )
-        admissibility = check_admissibility(restored.checkpoint, action_ledger.all())
+        admissibility = check_admissibility(restored.checkpoint, folded_actions)
         if not admissibility.admissible:
             has_action_ref = any(d["consumed_inputs"]["action_ids"] for d in admissibility.details)
             status = StateStatus.REQUIRES_REVIEW if has_action_ref else StateStatus.STALE
-            from continuum.models import Component, ComponentValidationEntry
 
             entries = list(validation.report.statuses)
             entries.append(
@@ -460,7 +536,6 @@ class RecoveryEngine:
                     detail=admissibility.reason,
                 )
             )
-            from continuum.models import StateValidationResult
 
             new_report = StateValidationResult(
                 run_id=validation.report.run_id,
@@ -492,42 +567,89 @@ class RecoveryEngine:
                 validation, rule_findings, strict_unknown=self.validator.strict_unknown
             )
 
-        plan = plan_repairs(
-            validation.report.statuses,
-            uncertain_actions=uncertain,
-            strict_unknown=self.validator.strict_unknown,
-            unprojectable=unprojectable,
-            exhausted_dependencies=exhausted_dependencies,
-            run_budget_exhausted=run_budget_exhausted,
+        active_ledger = ledger if ledger is not None else self.ledger
+        active_budgets = (
+            dependency_budgets if dependency_budgets is not None else self.dependency_budgets
         )
-        liveness_advisory = None
-        liveness_breaches = 0
-        try:
-            from continuum.recovery.health import advisory_for_storage
-
-            liveness_advisory = advisory_for_storage(self.storage, run_id)
-            # Count prior breaches as DETECTED events. The archived prefix
-            # folds in via the shared fetch, so a silence detected before a
-            # compaction still counts: the live tail alone would reset the
-            # breach count to zero (same archive-blindness family as #553).
+        if active_budgets is None and active_ledger is not None:
             try:
-                liveness_breaches = sum(
-                    1 for e in archive_aware_events if e.type == EventType.LIVENESS_SILENCE_DETECTED
-                )
+                from pathlib import Path
+
+                from continuum.budgets import DEFAULT_BUDGETS_PATH, load_budgets
+
+                active_budgets = load_budgets(Path(DEFAULT_BUDGETS_PATH))
             except Exception:
-                liveness_breaches = 0
-        except Exception:
-            liveness_advisory = None
+                active_budgets = None
+
+        exhausted_dependencies: set[str] = set()
+        run_budget_exhausted = False
+        if active_ledger is not None:
+            try:
+                run_budget_exhausted = active_ledger.requires_human(
+                    run_id, scope=scope, dependency_budgets=active_budgets
+                )
+                candidate_deps: set[str] = set()
+                if scope is not None:
+                    candidate_deps.update(scope)
+                else:
+                    for entry in validation.report.statuses:
+                        if entry.component == Component.EXTERNAL_DEPENDENCY and entry.component_id:
+                            candidate_deps.add(entry.component_id)
+                    for a in uncertain:
+                        if a.dep_scope:
+                            candidate_deps.add(a.dep_scope)
+
+                for dep in candidate_deps:
+                    if active_ledger.requires_human(
+                        run_id, dependency=dep, dependency_budgets=active_budgets
+                    ):
+                        exhausted_dependencies.add(dep)
+            except Exception:
+                # A degraded ledger must not brick recovery: the contract is
+                # then emitted without the budget line rather than changing
+                # the verdict.
+                run_budget_exhausted = False
+                exhausted_dependencies.clear()
+
         # Risk evaluation (issue #303): map triggers to modes, collect ids.
         # Runs before the decision so the worst trigger proposes alongside the
         # other signals; the most cautious proposal wins regardless of order.
         triggering_risks: list[str] = []
         risk_mode = None
         risk_rationale = None
+        winning_risk_events: list[Any] = []
         try:
-            from continuum.recovery.risk import evaluate_risk, load_risk_policy
+            from continuum.recovery.risk import (
+                DEFAULT_RISK_POLICY,
+                RiskPolicy,
+                RiskPolicyError,
+                evaluate_risk_action,
+                load_risk_policy,
+                signals_from_events,
+            )
 
-            policy = load_risk_policy()
+            # Policy loading is deliberately separate from evaluation. A
+            # rejected policy file must not take the whole risk assessment
+            # down with it: without this split, a RiskPolicyError raised here
+            # fell into the broad handler below, cleared every recorded risk,
+            # and an unhandled meltdown or duplicate side effect could read as
+            # safe-to-resume. Failing open to the conservative built-in
+            # defaults keeps the severe-trigger protections alive, and the
+            # fallback is counted so the misconfiguration is still visible
+            # (review of #1422).
+            policy_load_failed = False
+            try:
+                policy = load_risk_policy()
+            except RiskPolicyError:
+                policy_load_failed = True
+                policy = RiskPolicy(DEFAULT_RISK_POLICY)
+            if policy_load_failed:
+                try:
+                    from continuum.observability import RISK_POLICY_LOAD_FALLBACK, get_metrics
+
+                    get_metrics().increment(RISK_POLICY_LOAD_FALLBACK)
+                except Exception:
+                    pass
             # Archive-aware: the shared fetch walks the archived prefix too, so
             # compaction cannot empty triggering_risks by sealing the only
             # RISK_OBSERVED events away from this scan.
@@ -547,22 +669,28 @@ class RecoveryEngine:
                 trig = risk_ev.payload.get("trigger")
                 if not isinstance(trig, str):
                     continue
-                mode_str = evaluate_risk(trig, policy)
-                if mode_str is None:
-                    continue
-                try:
-                    candidate = RecoveryMode(mode_str)
-                except Exception:
+                # Score-aware evaluation: the event's confidence feeds the
+                # decision, so a token_runaway at or above the configured
+                # threshold escalates to ABORT instead of staying at WAIT. The
+                # plain mode lookup ignored both the score and the threshold,
+                # so an operator's token_runaway_threshold never applied to a
+                # real decision (review of #1422).
+                raw_score = risk_ev.payload.get("score", 0.0)
+                score = raw_score if isinstance(raw_score, (int, float)) else 0.0
+                candidate = evaluate_risk_action(trig, float(score), policy)
+                if candidate is None:
                     continue
                 if best_mode is None or SEVERITY[candidate] > SEVERITY[best_mode]:
                     best_mode = candidate
                     triggering = [risk_ev.event_id]
                     triggers = [trig]
                     repeating_steps = []
+                    winning_risk_events = [risk_ev]
                 elif SEVERITY[candidate] == SEVERITY[best_mode]:
                     triggering.append(risk_ev.event_id)
                     if trig not in triggers:
                         triggers.append(trig)
+                    winning_risk_events.append(risk_ev)
                 else:
                     continue
                 _collect_repeating_step(repeating_steps, risk_ev)
@@ -586,6 +714,39 @@ class RecoveryEngine:
             triggering_risks = []
             risk_mode = None
             risk_rationale = None
+            winning_risk_events = []
+
+        plan = plan_repairs(
+            validation.report.statuses,
+            uncertain_actions=uncertain,
+            strict_unknown=self.validator.strict_unknown,
+            unprojectable=unprojectable,
+            exhausted_dependencies=exhausted_dependencies,
+            run_budget_exhausted=run_budget_exhausted,
+            # Typed projections, never raw events: the planner stays a pure
+            # projection over RiskSignal rather than duck-typing payloads
+            # (issue #1423 review).
+            risk_events=signals_from_events(winning_risk_events),
+            state=validation.state,
+        )
+        liveness_advisory = None
+        liveness_breaches = 0
+        try:
+            from continuum.recovery.health import advisory_for_storage
+
+            liveness_advisory = advisory_for_storage(self.storage, run_id)
+            # Count prior breaches as DETECTED events. The archived prefix
+            # folds in via the shared fetch, so a silence detected before a
+            # compaction still counts: the live tail alone would reset the
+            # breach count to zero (same archive-blindness family as #553).
+            try:
+                liveness_breaches = sum(
+                    1 for e in archive_aware_events if e.type == EventType.LIVENESS_SILENCE_DETECTED
+                )
+            except Exception:
+                liveness_breaches = 0
+        except Exception:
+            liveness_advisory = None
         mode, rationale = self._decide(
             validation,
             uncertain,
@@ -599,6 +760,19 @@ class RecoveryEngine:
             exhausted_dependencies=exhausted_dependencies,
             run_budget_exhausted=run_budget_exhausted,
         )
+
+        if unreadable_ledger is not None:
+            # Folded at a corrupted record, the side-effect ledger is evidence
+            # of absence, not absence of evidence: REQUEST_HUMAN is the floor
+            # (#1907), the same floor-not-overwrite rule applied to an
+            # unreadable authority ledger above.
+            mode = max((mode, RecoveryMode.REQUEST_HUMAN), key=lambda m: SEVERITY[m])
+            rationale = (
+                *rationale,
+                f"action ledger unreadable (corrupted record at sequence "
+                f"{unreadable_ledger.sequence}): uncertain side effects cannot "
+                f"be enumerated",
+            )
 
         # Authority lifecycle (issue #289c): consumed authorities block resume
         # until an external probe reconciles them. The gate already refuses
@@ -646,12 +820,16 @@ class RecoveryEngine:
         reason = "; ".join(rationale) if rationale else validation.report.reason
 
         # Post-checkpoint file observations (#208): informational evidence for
-        # the resuming agent, never a factor in the decision itself.
+        # the resuming agent, never a factor in the decision itself -- so a log
+        # that cannot be read costs the section, not the verdict (#1907).
         after_sequence = 0
         latest_version = self.storage.latest_version(run_id)
         if latest_version is not None:
             after_sequence = latest_version.source_sequence
-        observations = collect_observations(self.storage, run_id, after_sequence=after_sequence)
+        try:
+            observations = collect_observations(self.storage, run_id, after_sequence=after_sequence)
+        except CorruptedRecord:
+            observations = []
 
         # Build liveness section for contract
         liveness_section = None
@@ -686,13 +864,18 @@ class RecoveryEngine:
 
         # Informed retry (#265): derive the prior-attempt account from events
         # already in the chain. Read-only, deterministic, None without history.
-        informed_retry = build_informed_retry(
-            self.storage,
-            run_id,
-            validation_report=validation.report,
-            uncertain_actions=uncertain,
-            plan=plan,
-        )
+        # Also None when the chain cannot be read: advisory evidence, not a
+        # signal (#1907).
+        try:
+            informed_retry = build_informed_retry(
+                self.storage,
+                run_id,
+                validation_report=validation.report,
+                uncertain_actions=uncertain,
+                plan=plan,
+            )
+        except CorruptedRecord:
+            informed_retry = None
 
         decision = RecoveryDecision(
             run_id=run_id,
@@ -706,7 +889,6 @@ class RecoveryEngine:
             impacted_files=impacted_files,
             tail_evidence=tail_evidence,
             informed_retry=informed_retry,
-            provider_diagnostics=provider_diagnostics,
         )
 
         # Process-wide counters (#1032). Imported lazily: observability imports
@@ -722,6 +904,26 @@ class RecoveryEngine:
             pass
 
         return decision
+
+    def _events_tolerant_to_corruption(
+        self, run_id: str, refusal: CorruptedRecord
+    ) -> Sequence[Event]:
+        """Full history on a readable log; the clean prefix on a damaged one.
+
+        ``read_all_events`` refuses at the first row it cannot parse, which on
+        a corrupted log would cost the confirmation, provenance, liveness and
+        risk scans everything after it. The refusal locates the damage
+        (#1907), so re-reading up to that sequence salvages what survived;
+        the INVALID state folded by ``restore`` keeps the verdict honest about
+        what is missing. A refusal with no location cannot be bounded, so the
+        scans see an empty history rather than a silently truncated one.
+        """
+        if refusal.sequence is None:
+            return []
+        try:
+            return self.storage.read_all_events(run_id, upto=refusal.sequence - 1)
+        except Exception:
+            return []
 
     def _budget_for(
         self, run_id: str, scope: Iterable[str] | None, plan: RepairPlan
@@ -739,7 +941,15 @@ class RecoveryEngine:
         if self._ledger is None:
             return None
         try:
-            return self._ledger.budget(run_id, scope=resolve_scope(scope, *plan.scopes))
+            # The budgets the engine was built with name the ceilings the
+            # contract asserts: without them the ledger reports its default of
+            # three attempts and the sealed evidence line claims room remains
+            # for a dependency budget that is already spent (#1846).
+            return self._ledger.budget(
+                run_id,
+                scope=resolve_scope(scope, *plan.scopes),
+                dependency_budgets=self.dependency_budgets,
+            )
         except Exception:
             return None
 
@@ -778,9 +988,11 @@ class RecoveryEngine:
     def record_attempt(
         self,
         run_id: str,
+        action_type: str | None = None,
         *,
         note: str = "",
         max_attempts: int | None = None,
+        global_max_attempts: int | None = None,
         dependency: str | None = None,
         dependencies: Iterable[str] | None = None,
         contract: RecoveryContract | None = None,
@@ -794,8 +1006,10 @@ class RecoveryEngine:
         budgets = dependency_budgets if dependency_budgets is not None else self.dependency_budgets
         return self.ledger.record_attempt(
             run_id,
+            action_type=action_type,
             note=note,
             max_attempts=max_attempts,
+            global_max_attempts=global_max_attempts,
             dependency=dependency,
             dependencies=dependencies,
             contract=contract,
@@ -807,8 +1021,10 @@ class RecoveryEngine:
     def requires_human(
         self,
         run_id: str,
+        action_type: str | None = None,
         *,
         max_attempts: int = 3,
+        global_max_attempts: int | None = None,
         dependency: str | None = None,
         dependencies: Iterable[str] | None = None,
         contract: RecoveryContract | None = None,
@@ -822,7 +1038,9 @@ class RecoveryEngine:
         budgets = dependency_budgets if dependency_budgets is not None else self.dependency_budgets
         return self.ledger.requires_human(
             run_id,
+            action_type=action_type,
             max_attempts=max_attempts,
+            global_max_attempts=global_max_attempts,
             dependency=dependency,
             dependencies=dependencies,
             contract=contract,
@@ -917,6 +1135,21 @@ class RecoveryEngine:
 
         if plan.requires_human:
             proposals.append((RecoveryMode.REQUEST_HUMAN, "at least one repair needs a person"))
+
+        # Hard constraint pins (issue #1414): dropped, unanchored, or violated hard pins must escalate
+        dropped_pins = [
+            e.component_id
+            for e in validation.report.statuses
+            if e.component is Component.PIN and e.status is not StateStatus.VALID
+        ]
+        if dropped_pins:
+            pins_str = ", ".join(filter(None, dropped_pins))
+            proposals.append(
+                (
+                    RecoveryMode.REQUEST_HUMAN,
+                    f"hard constraint pin(s) unanchored or violated: {pins_str}; operator confirmation required",
+                )
+            )
 
         if exhausted_dependencies:
             deps_str = ", ".join(sorted(exhausted_dependencies))

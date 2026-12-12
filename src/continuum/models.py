@@ -22,7 +22,7 @@ import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -63,6 +63,8 @@ __all__ = [
     "ConstraintPinned",
     "ConstraintRetracted",
     "ConstraintPin",
+    "ConstraintPinsVerified",
+    "ConstraintPinDropped",
     "AttemptLesson",
     "AuthorityConsumed",
     "AuthorityReconciled",
@@ -89,6 +91,7 @@ __all__ = [
     "RiskObservedPayload",
     "ObservedRisk",
     "validate_caused_by",
+    "validate_correlation_id",
     "PROJECTION_BOOKKEEPING",
 ]
 
@@ -596,6 +599,40 @@ class ConstraintPin(BaseModel):
         return value
 
 
+class ConstraintPinsVerified(BaseModel):
+    """Payload of ``CONSTRAINT_PINS_VERIFIED`` (issue #1413).
+
+    Records active constraint pin digest, count, and verification status
+    across log compaction and pre-compaction hooks.
+    """
+
+    model_config = Frozen
+
+    digest: str | None = None
+    count: int = 0
+    verified: bool = True
+    pins: tuple[dict[str, Any], ...] = ()
+
+
+class ConstraintPinDropped(BaseModel):
+    """Payload of ``CONSTRAINT_PIN_DROPPED`` (issue #1413).
+
+    Emitted when an active constraint fails verification or cannot be re-anchored.
+    """
+
+    model_config = Frozen
+
+    constraint_id: str = Field(strict=True)
+    sha256: str = Field(strict=True)
+    reason: str = "failed_verification"
+    level: Literal["hard", "soft"] = "hard"
+
+    @field_validator("constraint_id")
+    @classmethod
+    def _constraint_id_is_a_label(cls, value: str) -> str:
+        return _validated_constraint_id(value)
+
+
 class AttemptLesson(BaseModel):
     """Durable lesson from a failed attempt (issue #313).
 
@@ -968,11 +1005,12 @@ class RiskObservedPayload(BaseModel):
     model_config = Frozen
 
     trigger: str = Field(min_length=1, max_length=128)
-    """Risk class the monitor detected: ``loop``, ``error_cascade``,
-    ``latency_anomaly``, ``token_runaway``, ``silent_abort``, ``meltdown``,
-    ``side_effect_duplicate`` or ``governance_decay`` under the default policy.
-    Not restricted to that set: a monitor may name a class the installed policy
-    has not mapped yet, and the signal is recorded and ignored until it does."""
+    """Risk class the monitor detected: ``loop``, ``loop_persisting``,
+    ``error_cascade``, ``latency_anomaly``, ``token_runaway``, ``silent_abort``,
+    ``meltdown``, ``side_effect_duplicate`` or ``governance_decay`` under the
+    default policy. Not restricted to that set: a monitor may name a class the
+    installed policy has not mapped yet, and the signal is recorded and ignored
+    until it does."""
     score: float = Field(default=0.0, ge=0.0, le=1.0)
     """Confidence the monitor assigns to the observation, clamped to [0, 1]."""
     episode_id: str | None = Field(default=None, max_length=128)
@@ -1335,6 +1373,8 @@ class Action(BaseModel):
     contaminated origin can be enumerated. Round-tripped via the ledger
     payload and ``Action`` so the chain keeps the attribution.
     """
+    origin_observation_digest: str | None = None
+    """Alias for ``origin_digest`` (issue #1416)."""
     created_at: datetime = Field(default_factory=utcnow)
     started_at: datetime | None = None
     completed_at: datetime | None = None
@@ -1354,7 +1394,28 @@ class Action(BaseModel):
     claim.
     """
 
-    @field_validator("origin_digest")
+    correlation_id: str | None = None
+    """Optional correlation identifier linking this action to observed tool events."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _sync_origin_observation_digest(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            # Pydantic hands the validator the caller's own mapping, so write
+            # to a copy: mutating it in place leaks the alias back into the
+            # stored event payload the caller passed to model_validate.
+            data = dict(data)
+            ood = data.get("origin_observation_digest")
+            od = data.get("origin_digest")
+            if ood is not None and od is None:
+                data["origin_digest"] = ood
+            elif od is not None and ood is None:
+                data["origin_observation_digest"] = od
+            elif od is not None and ood is not None and od != ood:
+                raise ValueError("origin_digest and origin_observation_digest disagree")
+        return data
+
+    @field_validator("origin_digest", "origin_observation_digest")
     @classmethod
     def _origin_digest_is_sha256(cls, value: str | None) -> str | None:
         if value is None:
@@ -1362,6 +1423,27 @@ class Action(BaseModel):
         if not _SHA256_PATTERN.fullmatch(value):
             raise ValueError("origin_digest must be 64 lowercase hex characters")
         return value
+
+    @field_validator("correlation_id")
+    @classmethod
+    def _validate_correlation_id(cls, value: str | None) -> str | None:
+        return validate_correlation_id(value)
+
+
+def validate_correlation_id(correlation_id: Any) -> str | None:
+    """Validate an optional correlation identifier.
+
+    Must be None, or a non-empty string between 1 and 128 characters.
+    Whitespace-only or non-string values raise ValueError.
+    """
+    if correlation_id is None:
+        return None
+    if not isinstance(correlation_id, str):
+        raise ValueError("correlation_id must be a string")
+    stripped = correlation_id.strip()
+    if not stripped or len(correlation_id) > 128:
+        raise ValueError("correlation_id must be 1-128 characters and non-empty")
+    return correlation_id
 
 
 class ActionRecordPayload(BaseModel):
@@ -1378,6 +1460,7 @@ class ActionRecordPayload(BaseModel):
     action_type: str
     arguments: Mapping[str, Any] = Field(default_factory=dict)
     caused_by: list[str] = Field(default_factory=list)
+    correlation_id: str | None = None
 
     @field_validator("caused_by")
     @classmethod
@@ -1390,6 +1473,11 @@ class ActionRecordPayload(BaseModel):
             if not 1 <= len(item) <= 128:
                 raise ValueError("caused_by entries must be 1-128 chars")
         return value
+
+    @field_validator("correlation_id")
+    @classmethod
+    def _validate_correlation_id(cls, value: str | None) -> str | None:
+        return validate_correlation_id(value)
 
 
 def _validate_caused_by_known(caused_by: list[str], known_ids: set[str]) -> None:

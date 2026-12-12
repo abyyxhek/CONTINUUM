@@ -16,7 +16,7 @@ Deep install and dependency material. The [README Quick Start](../README.md#quic
 
 ## Install levels
 
-The core library has **one** runtime dependency (`pydantic>=2.7`). Everything else is an optional extra (see `pyproject.toml:30` and `pyproject.toml:32-72`).
+The core library has **one** runtime dependency (`pydantic>=2.7`). Everything else is an optional extra (see `pyproject.toml:30` and `pyproject.toml:32-87`).
 
 ```bash
 # Contributors (recommended): everything needed to run tests, lint, type-check
@@ -27,11 +27,14 @@ uv pip install -e .
 
 # Composable extras
 uv pip install -e ".[mcp]"           # MCP server (13 stdio tools), requires mcp>=2.0
-uv pip install -e ".[otel]"          # OpenTelemetry bridge, opentelemetry-api>=1.20
+uv pip install -e ".[otel]"          # OpenTelemetry bridge, API + SDK >=1.20
+uv pip install -e ".[browser]"       # BrowserAdapter, Playwright (run playwright install chromium separately)
+uv pip install -e ".[kubernetes]"    # KubernetesAdapter, Kubernetes client; kubectl and a cluster remain external
 uv pip install -e ".[langgraph]"     # LangGraph adapter
 uv pip install -e ".[openai]"        # OpenAI Agents SDK adapter (also pulls mcp transitively)
 uv pip install -e ".[langchain]"     # LangChain adapter
 uv pip install -e ".[attest]"        # Ed25519 attestation (continuum attest)
+uv pip install -e ".[spiffe]"        # SPIFFE workload identity binding for attestations (issue #745)
 uv pip install -e ".[postgres]"      # PostgreSQL backend, psycopg>=3.2
 uv pip install -e ".[dev,postgres]"  # full dev + live Postgres contract tests
 ```
@@ -45,17 +48,21 @@ Combine freely: `[dev]` already includes `mcp`, `langgraph`, `langchain`, `opena
 | Package | Where declared | Purpose | Required? |
 |:--|:--|:--|:--|
 | `pydantic>=2.7` | `pyproject.toml:30` (core `dependencies`) | Immutable models, hash-chained events | **Yes, always** |
-| `mcp>=2.0` | `pyproject.toml:53` (`[mcp]`), also in `[dev]` | MCP server (`continuum-mcp`) stdio transport | Only for MCP server (also pulled transitively by `openai-agents`) |
-| `opentelemetry-api>=1.20` | `pyproject.toml:55` (`[otel]`) | Span-processor bridge (`continuum.otel`) | Only for OTel directly; may appear transitively via `mcp`/`openai-agents` |
-| `langgraph>=0.2` | `pyproject.toml:58` (`[langgraph]`) | LangGraph adapter | Only for LangGraph (also pulled transitively by `langchain`) |
-| `openai-agents>=0.2` | `pyproject.toml:61` (`[openai]`) | OpenAI Agents SDK adapter | Only for OpenAI |
-| `langchain>=0.3` | `pyproject.toml:64` (`[langchain]`) | LangChain adapter | Only for LangChain |
-| `cryptography>=45.0` | `pyproject.toml:69` (`[attest]`), also in `[dev]` | Ed25519 event-chain attestation | Only for `continuum attest` |
-| `psycopg>=3.2` | `pyproject.toml:72` (`[postgres]`) | PostgreSQL storage backend | Only for Postgres |
+| `mcp>=2.0` | `pyproject.toml:58` (`[mcp]`), also in `[dev]` | MCP server (`continuum-mcp`) stdio transport | Only for MCP server (also pulled transitively by `openai-agents`) |
+| `opentelemetry-api>=1.20` | `pyproject.toml:69` (`[otel]`) | Span-processor bridge (`continuum.otel`) | Only for OTel directly; may appear transitively via instrumentation |
+| `opentelemetry-sdk>=1.20` | `pyproject.toml:69` (`[otel]`) | SDK span processor used by the OTel bridge | Only for OTel directly |
+| `playwright>=1.40` | `pyproject.toml:61` (`[browser]`) | Browser automation through `BrowserAdapter`; install Chromium separately | Only for `BrowserAdapter` |
+| `kubernetes>=29` | `pyproject.toml:65` (`[kubernetes]`) | Kubernetes availability check for `KubernetesAdapter`; `kubectl` and a configured cluster remain external | Only for `KubernetesAdapter` |
+| `langgraph>=0.2` | `pyproject.toml:72` (`[langgraph]`) | LangGraph adapter | Only for LangGraph (also pulled transitively by `langchain`) |
+| `openai-agents>=0.2` | `pyproject.toml:75` (`[openai]`) | OpenAI Agents SDK adapter | Only for OpenAI |
+| `langchain>=0.3` | `pyproject.toml:78` (`[langchain]`) | LangChain adapter | Only for LangChain |
+| `cryptography>=45.0` | `pyproject.toml:83` (`[attest]`), also in `[dev]` | Ed25519 event-chain attestation | Only for `continuum attest` |
+| `spiffe>=0.3.0` | `pyproject.toml:86` (`[spiffe]`) | SPIFFE Workload API client (py-spiffe) for binding workload identities to attestations (issue #745) | Only for SPIFFE Workload API use in `continuum attest`, `continuum attest-verify`, and `continuum resume` (`--spiffe`, `--workload-provider spiffe`, or the default provider); without it those checks fail closed |
+| `psycopg>=3.2` | `pyproject.toml:89` (`[postgres]`) | PostgreSQL storage backend | Only for Postgres |
 | **Dev / test tooling** (all in `pyproject.toml:33-50` `[dev]`) | | | Only for contributors |
 | `pytest>=8.0`, `pytest-cov>=5.0`, `pytest-asyncio>=0.23` |  | Test runner + coverage + async MCP tests | Dev |
 | `hypothesis>=6.0` |  | Property-based tests (hashing, models) | Dev |
-| `ruff==0.16.5` |  | Lint + format (CI enforces `ruff check` + `ruff format --check`) | Dev |
+| `ruff==0.17.3` |  | Lint + format (CI enforces `ruff check` + `ruff format --check`) | Dev |
 | `mypy>=1.13` + `pydantic.mypy` |  | Strict type-check (CI runs `mypy src/continuum`) | Dev |
 
 No other runtime dependencies. The CLI, storage, recovery engine, and checkpointing use only the Python standard library.
@@ -97,14 +104,14 @@ continuum-mcp --help             # needs [mcp] or [dev]
 # powershell -ExecutionPolicy Bypass -File .\try-it.ps1
 # powershell -ExecutionPolicy Bypass -File .\try-it.ps1 cli --help
 
-# Full test suite (~2,864 tests; exact skips vary by environment)
+# Full test suite (~4400 tests; exact skips vary by environment)
 pytest -q                        # or: ./try-it.sh test
 pytest --no-cov --tb=short -q    # faster, no coverage
 pytest tests/test_events.py -v   # single file
 
 # Lint and type-check (must pass for PRs)
-ruff check src/ tests/ examples/ scripts/ demo-run/
-ruff format --check src/ tests/ examples/ scripts/ demo-run/
+ruff check src/ tests/ examples/ scripts/ demo-run/ benchmarks/
+ruff format --check src/ tests/ examples/ scripts/ demo-run/ benchmarks/
 mypy src/continuum
 ```
 

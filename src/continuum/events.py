@@ -81,9 +81,11 @@ class EventType(StrEnum):
     WORK_COMPLETED = "WORK_COMPLETED"
     DEPENDENCY_DECLARED = "DEPENDENCY_DECLARED"
 
-    # constraints (issue #416): first-class pins carrying hashes, never text
+    # constraints (issues #416, #1413, #1414): first-class pins carrying hashes, never text
     CONSTRAINT_PINNED = "CONSTRAINT_PINNED"
     CONSTRAINT_RETRACTED = "CONSTRAINT_RETRACTED"
+    CONSTRAINT_PINS_VERIFIED = "CONSTRAINT_PINS_VERIFIED"
+    CONSTRAINT_PIN_DROPPED = "CONSTRAINT_PIN_DROPPED"
 
     # approvals
     APPROVAL_REQUESTED = "APPROVAL_REQUESTED"
@@ -98,11 +100,6 @@ class EventType(StrEnum):
     STATE_CHECKPOINTED = "STATE_CHECKPOINTED"
     STATE_VALIDATED = "STATE_VALIDATED"
     ENVIRONMENT_CHANGED = "ENVIRONMENT_CHANGED"
-    # Which world-observers a run trusts at resume (issue #762). Append-only:
-    # the newest one is the authoritative configuration, and the payload holds
-    # the whole set, so an add and a remove are both full rewrites. Not folded:
-    # it configures validation rather than describing the task.
-    ENVIRONMENT_PROVIDERS_CONFIGURED = "ENVIRONMENT_PROVIDERS_CONFIGURED"
     RECOVERY_STARTED = "RECOVERY_STARTED"
     RECOVERY_COMPLETED = "RECOVERY_COMPLETED"
     RECOVERY_BLOCKED = "RECOVERY_BLOCKED"
@@ -155,6 +152,10 @@ class EventType(StrEnum):
 
     # precompact hook: context compaction boundary for agents that summarize history
     PRECOMPACT_HOOK = "PRECOMPACT_HOOK"
+
+    # tenant memory logical tombstoning (issues #304, #567, #1417): GDPR right-to-erasure
+    # and compliance audit seal. Records tenant identifier, record key pattern,
+    # tombstone reason, and operator authorization.
     MEMORY_TOMBSTONED = "MEMORY_TOMBSTONED"
 
     # outbound notifications (issue #305): the bell next to the HITL door.

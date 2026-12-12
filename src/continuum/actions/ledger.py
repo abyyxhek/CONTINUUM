@@ -42,6 +42,7 @@ The distinction is documented rather than marketed away.
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
@@ -73,15 +74,29 @@ from continuum.budgets import (
 )
 from continuum.concurrency.lease import LeaseCoordinator
 from continuum.events import Event, EventType
-from continuum.models import Action, ActionStatus, ConsumedInputs, Origin, UnknownSideEffect, utcnow
+from continuum.models import (
+    Action,
+    ActionStatus,
+    ConsumedInputs,
+    Origin,
+    UnknownSideEffect,
+    utcnow,
+    validate_correlation_id,
+)
 from continuum.security.hashing import canonical_sanitize, stable_hash
-from continuum.storage.base import Storage
+from continuum.storage.base import ConcurrentWriteError, CorruptedRecord, Storage
 
 _ACTION_EVENT_TYPES = (
     EventType.ACTION_RECORDED,
     EventType.ACTION_RECONCILED,
     EventType.ACTION_COMPENSATED,
 )
+
+#: A full idempotency key as it is stored in the action index: a stable
+#: content hash, which is 64 lowercase hex characters. Partial record keys
+#: never match this shape, which is how the forensic fallback tells a key it
+#: can address in the index from one it cannot (#1416).
+_IDEMPOTENCY_KEY_PATTERN = re.compile(r"[0-9a-f]{64}")
 
 
 def fold_action_events(events: Any) -> dict[str, Action]:
@@ -98,7 +113,35 @@ def fold_action_events(events: Any) -> dict[str, Action]:
         key = str(payload.get("key", ""))
         if not key:
             continue
-        actions[key] = Action.model_validate(payload["action"])
+        raw_action = payload.get("action")
+        if isinstance(raw_action, dict):
+            act_dict = dict(raw_action)
+            if "correlation_id" not in act_dict and "correlation_id" in payload:
+                act_dict["correlation_id"] = payload["correlation_id"]
+            new_action = Action.model_validate(act_dict)
+            # A losing concurrent claim must not revert a completed (or failed)
+            # action to STARTED/UNKNOWN: the effect's terminal status is sticky,
+            # and a later ACTION_RECORDED carrying a stale snapshot cannot erase
+            # it (issue #1972). COMPENSATED still overrides, because it records
+            # an explicit undo rather than a stale in-flight attempt.
+            existing = actions.get(key)
+            if (
+                existing is not None
+                and existing.status in (ActionStatus.COMPLETED, ActionStatus.FAILED)
+                and new_action.status in (ActionStatus.STARTED, ActionStatus.UNKNOWN)
+            ):
+                continue
+            actions[key] = new_action
+        elif isinstance(raw_action, Action):
+            new_action = raw_action
+            existing = actions.get(key)
+            if (
+                existing is not None
+                and existing.status in (ActionStatus.COMPLETED, ActionStatus.FAILED)
+                and new_action.status in (ActionStatus.STARTED, ActionStatus.UNKNOWN)
+            ):
+                continue
+            actions[key] = new_action
     return actions
 
 
@@ -110,6 +153,7 @@ __all__ = [
     "ClaimLockError",
     "fold_action_events",
     "forensic_join_across_runs",
+    "get_memory_provenance",
 ]
 
 
@@ -124,6 +168,12 @@ class ClaimResolution(NamedTuple):
     key: IdempotencyKey
     existing: Action | None
     foreign: Action | None
+    # The log head observed during resolution. ``claim`` records with it as
+    # ``expected_sequence`` so a writer that advanced the log between the fold
+    # and the append is rejected instead of silently opening a second slot
+    # (issue #1889). Zero only when a resolution was built without observing
+    # the head, which no write path does.
+    head_sequence: int = 0
 
     @property
     def opens_slot(self) -> bool:
@@ -446,6 +496,8 @@ class ActionLedger:
         self._lease = lease
         self._holder_id = holder_id or ""
         self._ttl = ttl
+        self._folded_cache: dict[str, Action] | None = None
+        self._cache_head: int = 0
 
     # -- single-writer ---------------------------------------------------- #
 
@@ -522,6 +574,19 @@ class ActionLedger:
             )
         except Exception:
             return None
+
+    def _settlement_authorization_id(self, action: Action) -> str | None:
+        """The bucket a settlement of ``action`` draws from.
+
+        The claim that opened the slot pinned its bucket onto the record
+        (issue #1052), so the settlement reads it back and the two share one
+        counter whatever the caller sends between them. A record written before
+        the field existed carries ``None`` and is re-derived from its stored
+        arguments with no volatile declaration, which is the pre-#1052 rule.
+        """
+        if getattr(action, "budget_authorization_id", None) is not None:
+            return action.budget_authorization_id
+        return self._budget_authorization_id(action.action_type, None, dict(action.arguments), ())
 
     def _budget_refuse_if_exhausted(
         self,
@@ -637,7 +702,21 @@ class ActionLedger:
 
     # -- reading ---------------------------------------------------------- #
 
-    def _replay(self) -> dict[str, Action]:
+    def _merged_events(self) -> Iterator[Event]:
+        """The run's archive and live streams, merged in sequence order.
+
+        Compaction (issue #239) moves events into the archive rather than
+        deleting them, so any read of a run's history has to merge both
+        streams or a claim settled before compaction vanishes. Shared by the
+        fold and by the rendered-key index so both see the same history.
+        """
+        return merge(
+            self.storage.read_archived_events(self.run_id),
+            self.storage.read_events(self.run_id),
+            key=lambda e: e.sequence,
+        )
+
+    def _replay(self, *, refresh: bool = False) -> dict[str, Action]:
         """Rebuild the ledger by folding action events. Cheap and verifiable.
 
         Archived events (compaction, issue #239) fold too: a claim settled
@@ -647,12 +726,36 @@ class ActionLedger:
         sorted, so they merge linearly instead of paying a re-sort on this
         hot path.
         """
-        merged = merge(
-            self.storage.read_archived_events(self.run_id),
-            self.storage.read_events(self.run_id),
-            key=lambda e: e.sequence,
-        )
-        return fold_action_events(merged)
+        head = self.storage.last_sequence(self.run_id)
+        if self._folded_cache is not None and not refresh and head == self._cache_head:
+            return self._folded_cache
+        # The fold only changes when an action event is appended. A non-action
+        # event (tool call, decision, checkpoint annotation, ...) advances the
+        # log head but leaves the fold untouched, so a cache built over the
+        # earlier prefix stays correct and need not be rebuilt (issue #2023).
+        if self._folded_cache is not None and not refresh and self._cache_head is not None:
+            has_action = False
+            try:
+                for ev in self.storage.read_events(self.run_id, after_sequence=self._cache_head):
+                    if ev.type in _ACTION_EVENT_TYPES:
+                        has_action = True
+                        break
+            except Exception:
+                has_action = True
+            if not has_action:
+                try:
+                    for ev in self.storage.read_archived_events(self.run_id):
+                        if ev.sequence > self._cache_head and ev.type in _ACTION_EVENT_TYPES:
+                            has_action = True
+                            break
+                except Exception:
+                    has_action = True
+            if not has_action:
+                self._cache_head = head
+                return self._folded_cache
+        self._folded_cache = fold_action_events(self._merged_events())
+        self._cache_head = head
+        return self._folded_cache
 
     def folded(self) -> dict[str, Action]:
         """Public view of the ``key -> newest action`` fold, archive included."""
@@ -688,8 +791,42 @@ class ActionLedger:
         """Return the current action state for ``key``, or ``None`` if unclaimed."""
         return self._replay().get(key)
 
+    def _rendered_key_index(self) -> dict[str, set[str]]:
+        """Map each recorded rendered key to the stored key(s) it hashed to.
+
+        ``claim`` hashes the key a caller supplies, so the ledger is keyed by
+        the digest while every human-facing string names the pre-hash original:
+        the gate's deny text, the claim response, ``continuum actions`` and the
+        log all print it. That original rides along on the ACTION_RECORDED
+        payload as ``rendered_key``, which the forensic join already reads back.
+        This index is the same join from the other direction, so a caller
+        holding a printed key can reach the action it named.
+
+        Scans the merged stream rather than the fold because the fold keeps only
+        the hashed key. Only claim records carry a ``rendered_key``, so
+        settlement events contribute nothing, and the archive matters for the
+        same reason it matters to :meth:`_replay`: a claim made before
+        compaction must stay resolvable afterwards.
+
+        Returns a set per rendered key because the digest mixes in the action
+        type and scope, so one rendered string can name genuinely different
+        actions. :meth:`resolve_key` only accepts an unambiguous mapping.
+        """
+        index: dict[str, set[str]] = {}
+        for event in self._merged_events():
+            if event.type not in _ACTION_EVENT_TYPES:
+                continue
+            payload = event.payload or {}
+            rendered = payload.get("rendered_key")
+            stored = payload.get("key")
+            if not rendered or not stored:
+                continue
+            index.setdefault(str(rendered), set()).add(str(stored))
+        return index
+
     def resolve_key(self, identifier: str) -> str | None:
-        """The ledger key for ``identifier``, which may be a key or an ``action_id``.
+        """The ledger key for ``identifier``: a key, an ``action_id``, or the
+        rendered key every message prints.
 
         The ledger is keyed by idempotency key, but almost everything a caller
         reads back is keyed by ``action_id``: ``Action.action_id`` itself, the
@@ -698,15 +835,29 @@ class ActionLedger:
         recovering caller has in hand is usually the one the settle methods did
         not accept, and the two are indistinguishable by shape (issue #367).
 
-        Resolving both here rather than at one call site means every settle
-        method inherits it, and the recovery guidance that names an ``action_id``
-        becomes executable as written instead of needing to be rewritten in terms
-        of an identifier no output exposes.
+        Resolving all of them here rather than at one call site means every
+        settle method inherits it, and the recovery guidance that names an
+        ``action_id`` becomes executable as written instead of needing to be
+        rewritten in terms of an identifier no output exposes.
 
-        The mapping is unambiguous: one key holds one action, and a re-claim after
-        FAILED or COMPENSATED copies the existing action, so ``action_id`` stays
-        with its key rather than being reissued. Returns ``None`` when neither
-        space matches.
+        The third space is the rendered key, the pre-hash original the gate
+        hands back in its deny message and instructs the caller to claim. It is
+        the identifier an agent following the printed instructions actually
+        holds, and before this fallback the claim it was told to make was the
+        one thing it could not then settle: claim accepted the rendered key and
+        hashed it, while the settle methods resolved only the digest or the
+        ``action_id``, so the loop the product is built on dead-ended and the
+        action stayed STARTED forever.
+
+        The mapping is unambiguous: one key holds one action, and a re-claim
+        after FAILED or COMPENSATED copies the existing action, so
+        ``action_id`` stays with its key rather than being reissued. The
+        rendered space is not: the digest mixes in the action type and scope,
+        so one rendered string can name several actions. Those are left
+        unresolved rather than guessed at, because settling is a claim about
+        the outside world and picking the wrong record would record it as done.
+        Returns ``None`` when no space matches, or when the rendered key is
+        ambiguous.
         """
         folded = self._replay()
         if identifier in folded:
@@ -714,6 +865,9 @@ class ActionLedger:
         for stored_key, action in folded.items():
             if action.action_id == identifier:
                 return stored_key
+        candidates = self._rendered_key_index().get(identifier)
+        if candidates and len(candidates) == 1:
+            return next(iter(candidates))
         return None
 
     def resolve_claim(
@@ -758,6 +912,7 @@ class ActionLedger:
             volatile=volatile,
             key=key,
         )
+        head_sequence = self.storage.last_sequence(self.run_id)
         existing = self.get(resolved)
         foreign: Action | None = None
         if existing is None and not scoped_to_run:
@@ -776,8 +931,71 @@ class ActionLedger:
                 # The caller reports completion or failure against the key in
                 # the outcome, so it must be the stored key of the record being
                 # deferred to, not the freshly-derived one.
-                return ClaimResolution(matched[0], matched[1], foreign)
-        return ClaimResolution(resolved, existing, foreign)
+                return ClaimResolution(matched[0], matched[1], foreign, head_sequence=head_sequence)
+        return ClaimResolution(resolved, existing, foreign, head_sequence=head_sequence)
+
+    def resolve_prior(
+        self,
+        action_type: str,
+        arguments: Mapping[str, Any] | None = None,
+        *,
+        volatile: Sequence[str] = (),
+        scoped_to_run: bool = True,
+        key: str | None = None,
+    ) -> tuple[IdempotencyKey, Action] | None:
+        """The record a claim for these inputs would defer to, or None.
+
+        The three lookups :meth:`claim` performs, extracted so a gate that runs
+        *before* claim answers the same question claim will act on. The run-level
+        retry budget (issue #240) is evaluated at the intercept site, before
+        claim opens a slot; resolving under the derived key while claim answers
+        from another one let an exhausted budget suppress the very dedup and
+        reconciliation answers the gate exists to pass through (issue #1080).
+
+        In order: the exact idempotency key; then, for an unscoped claim, another
+        run's record under the same run-global key (issue 34); then, only when the
+        caller asserted no identity of its own, the drift-tolerant
+        :meth:`_identity_match`. An explicit key *is* the identity, so the
+        fallbacks are skipped for it: no drift is possible, and the derived key is
+        the stored key.
+
+        Returns ``(stored_key, action)``. For an identity match the key is the
+        *stored* key rather than the freshly-derived one, because that is the key
+        claim records and the caller settles against. None when nothing
+        identifies a prior attempt, which is the only case a fresh slot opens.
+        """
+        explicit_key = key is not None
+        idem = idempotency_key(
+            action_type,
+            arguments,
+            scope=self.run_id if scoped_to_run else None,
+            volatile=volatile,
+            key=key,
+        )
+        existing = self.get(idem)
+        if existing is not None:
+            return IdempotencyKey(idem), existing
+
+        foreign: Action | None = None
+        if not scoped_to_run:
+            # The local log has no such action, but an unscoped key claims
+            # global identity, so another run may already hold it.
+            foreign = self._foreign_action(idem)
+        # A foreign record that completed, or that another run is still
+        # mid-flight on, already settles this claim. A foreign failure only
+        # means nothing stands in the way of this run's own slot, so the
+        # drift-tolerant lookup still gets its turn.
+        foreign_settles = foreign is not None and foreign.status not in (
+            ActionStatus.FAILED,
+            ActionStatus.COMPENSATED,
+        )
+        if foreign is not None and foreign_settles:
+            return IdempotencyKey(idem), foreign
+        if not explicit_key:
+            matched = self._identity_match(action_type, arguments, volatile)
+            if matched is not None:
+                return matched
+        return None
 
     def _identity_match(
         self,
@@ -917,7 +1135,10 @@ class ActionLedger:
         pinning: dict[str, str] | None = None,
         grant: dict[str, str] | None = None,
         origin_digest: str | None = None,
+        origin_observation_digest: str | None = None,
         rendered_key: str | None = None,
+        correlation_id: str | None = None,
+        expected_sequence: int | None = None,
     ) -> Action:
         payload: dict[str, Any] = {
             "key": key,
@@ -927,6 +1148,9 @@ class ActionLedger:
             "external_id": action.external_id,
             "action": action.model_dump(mode="json"),
         }
+        cid = correlation_id if correlation_id is not None else action.correlation_id
+        if cid is not None:
+            payload["correlation_id"] = cid
         if pinning:
             # Issue #241: caller-asserted environment hashes ride on the
             # STARTED record so drift is diffable per attempt. Settlements
@@ -937,13 +1161,19 @@ class ActionLedger:
             # time; terminal records inherit it via the shared payload keys,
             # so scan_grants can mark consumption from either event type.
             payload["grant"] = dict(grant)
-        if origin_digest is not None or action.origin_digest is not None:
-            # Origin digest (issue #304, #566): hash of the originating
+        od = origin_digest if origin_digest is not None else getattr(action, "origin_digest", None)
+        ood = (
+            origin_observation_digest
+            if origin_observation_digest is not None
+            else getattr(action, "origin_observation_digest", None)
+        )
+        digest = ood if ood is not None else od
+        if digest is not None:
+            # Origin digest (issue #304, #566, #1416): hash of the originating
             # observation that motivated this write. Stored both top-level
             # for forensic filtering and inside the action for round-trip.
-            digest = origin_digest if origin_digest is not None else action.origin_digest
-            if digest is not None:
-                payload["origin_digest"] = digest
+            payload["origin_digest"] = digest
+            payload["origin_observation_digest"] = digest
         if rendered_key is not None:
             payload["rendered_key"] = rendered_key
         elif action.arguments and "record_key" in action.arguments:
@@ -951,8 +1181,89 @@ class ActionLedger:
             # rather than explicit key; keep forensic searchable.
             with suppress(Exception):
                 payload["rendered_key"] = str(action.arguments.get("record_key"))
-        self.storage.append_event(self.run_id, event_type, payload, source=self._source)
+        evt = self.storage.append_event(
+            self.run_id,
+            event_type,
+            payload,
+            expected_sequence=expected_sequence,
+            source=self._source,
+        )
+        if self._folded_cache is not None and evt.sequence == self._cache_head + 1:
+            self._folded_cache[key] = action
+            self._cache_head = evt.sequence
+        else:
+            self._folded_cache = None
+            self._cache_head = evt.sequence
         return action
+
+    def _handle_claim_conflict(
+        self,
+        action_type: str,
+        arguments: Mapping[str, Any] | None,
+        *,
+        volatile: Sequence[str],
+        scoped_to_run: bool,
+        key: str | None,
+        on_unknown: Callable[[Action], ActionOutcome | None] | None,
+    ) -> ActionOutcome | None:
+        """Handle a ConcurrentWriteError during claim by re-folding against the new head.
+
+        ``key`` is the *caller's* raw key, not the resolved one: an explicit key
+        is re-hashed with its scope and action type, so passing a resolved key
+        here would derive a different identity and the re-fold would look past
+        the winning claim entirely (issue #1889).
+
+        If another worker claimed the action, discover it, mark UNKNOWN, and raise
+        UnknownSideEffect (or return fresh=False if already completed).
+        If the concurrent write was unrelated, return None so the caller can retry.
+        """
+        refolded = self.resolve_claim(
+            action_type,
+            arguments,
+            volatile=volatile,
+            scoped_to_run=scoped_to_run,
+            key=key,
+        )
+        if refolded.existing is None and refolded.foreign is not None:
+            foreign = refolded.foreign
+            if foreign.status is ActionStatus.COMPLETED:
+                return ActionOutcome(key=refolded.key, action=foreign, fresh=False)
+            if foreign.status in (ActionStatus.STARTED, ActionStatus.UNKNOWN):
+                raise UnknownSideEffect(
+                    f"action {foreign.action_type!r} (key {refolded.key[:12]}...) has an "
+                    f"unresolved attempt recorded by another run; reconcile "
+                    f"that run before claiming the same unscoped identity."
+                )
+
+        if refolded.existing is not None:
+            winning = refolded.existing
+            if winning.status is ActionStatus.COMPLETED:
+                return ActionOutcome(key=refolded.key, action=winning, fresh=False)
+            if winning.status in (ActionStatus.STARTED, ActionStatus.UNKNOWN):
+                if on_unknown is not None:
+                    resolved_outcome = on_unknown(winning)
+                    if resolved_outcome is not None:
+                        self._record(
+                            resolved_outcome.key,
+                            resolved_outcome.action,
+                            EventType.ACTION_RECONCILED,
+                        )
+                        return resolved_outcome
+                uncertain = winning.model_copy(
+                    update={"status": ActionStatus.UNKNOWN, "side_effect_uncertain": True}
+                )
+                with suppress(ConcurrentWriteError):
+                    # The marking carries the head we folded against, so a
+                    # log that has moved on (the winner settled between our
+                    # fold and this append) rejects the write instead of
+                    # letting UNKNOWN clobber a recorded outcome (#1889).
+                    self._record(refolded.key, uncertain, expected_sequence=refolded.head_sequence)
+                raise UnknownSideEffect(
+                    f"action {winning.action_type!r} (key {refolded.key[:12]}...) was interrupted before its "
+                    f"outcome was recorded; the side effect may or may not have occurred. "
+                    f"Reconcile it before retrying."
+                )
+        return None
 
     @staticmethod
     def _count_claim() -> None:
@@ -989,6 +1300,8 @@ class ActionLedger:
         pinning: dict[str, str] | None = None,
         grant: Mapping[str, str] | None = None,
         origin_digest: str | None = None,
+        origin_observation_digest: str | None = None,
+        correlation_id: str | None = None,
     ) -> ActionOutcome:
         """Register intent to perform an action, or report it already happened.
 
@@ -1013,271 +1326,404 @@ class ActionLedger:
         claim, and an unresolved attempt in another run raises
         ``UnknownSideEffect`` rather than opening a parallel slot (issue 34).
 
+        Race semantics (issue #1889): the resolution captures the log's head
+        sequence and the record appends with it as ``expected_sequence``. A
+        claim that folded a free slot and then lost the race to another writer
+        is rejected by the storage compare-and-set, re-folds against the new
+        head, and defers to the winning claim, raising ``UnknownSideEffect`` when
+        the winner is still in flight, rather than opening a second slot. A
+        concurrent event unrelated to this identity is absorbed by a retry;
+        only a claim that keeps losing across five attempts surfaces the
+        ``ConcurrentWriteError``.
+
         Raises ``UnknownSideEffect`` when a previous attempt was interrupted and
         its real-world outcome cannot be determined, unless ``on_unknown``
         resolves it.
         """
         _explicit_rendered = key
-        # The resolution is shared with the retry-budget gate in the MCP
-        # intercept handler, which has to decide *before* a slot is opened
-        # whether to allow it. Doing the lookup twice in two places let the two
-        # readers disagree about what a claim would find (issue #1080).
-        resolved = self.resolve_claim(
-            action_type,
-            arguments,
-            volatile=volatile,
-            scoped_to_run=scoped_to_run,
-            key=key,
-        )
-        key = resolved.key
-        rendered_key = _explicit_rendered
-        existing = resolved.existing
-        foreign = resolved.foreign
-
-        if existing is None and foreign is not None:
-            # The local log has no such action, but an unscoped key claims
-            # global identity: another run may already hold it (issue 34).
-            if foreign.status is ActionStatus.COMPLETED:
-                # The effect already happened under this identity, wherever
-                # it happened. Report it instead of duplicating it.
-                return ActionOutcome(key=key, action=foreign, fresh=False)
-            if foreign.status in (ActionStatus.STARTED, ActionStatus.UNKNOWN):
-                # Another run is mid-flight on the same identity and this
-                # ledger cannot reconcile a foreign record (its outcome
-                # belongs to that run's log), so refuse rather than guess.
-                raise UnknownSideEffect(
-                    f"action {foreign.action_type!r} (key {key[:12]}...) has an "
-                    f"unresolved attempt recorded by another run; reconcile "
-                    f"that run before claiming the same unscoped identity."
-                )
-            # FAILED or COMPENSATED elsewhere means no live effect stands
-            # in the way; this run may open its own slot.
-
-        # Single-use grants (#269): refuse resurrection of spent authority
-        # before anything fires. A live attempt carrying the same grant under
-        # the same key is an ordinary mid-flight retry and passes through.
-        grant_clean = normalize_grant(grant)
-        authority_history: Sequence[Event] | None = None
-        if grant_clean is not None:
-            authority_history = self.storage.read_all_events(self.run_id)
-            spent, grants_by_key = scan_grants(authority_history)
-            prior = spent.get(grant_clean["id"])
-            live_match = (
-                existing is not None
-                and existing.status is ActionStatus.STARTED
-                and grants_by_key.get(key, {}).get("id") == grant_clean["id"]
-            )
-            if prior is not None and not live_match:
-                denied = GrantDenied(grant_clean["id"], prior, key)
-                self.storage.append_event(
-                    self.run_id,
-                    EventType.GRANT_DENIED,
-                    {
-                        "grant_id": grant_clean["id"],
-                        "scope": grant_clean["scope"],
-                        "prior_action_id": prior.action_id,
-                        "prior_status": prior.status,
-                        "attempted_key": key,
-                        "attempted_action_type": action_type,
-                    },
-                )
-                raise denied
-
-        # Authority resurrection via AUTHORITY_CONSUMED (issue #289b): a
-        # consumed authority must not be reused even with a fresh key or
-        # drifted arguments. The check mirrors the grant check but scans
-        # AUTHORITY_CONSUMED events. A live retry under the same key and
-        # authority is allowed, mirroring the grant live_match rule.
-        from continuum.gate import collect_consumed_authorities, find_consumed_authority
-
-        authority_id = None
-        prior_ev = None
-        if grant_clean is not None:
-            authority_id = grant_clean["id"]
-            if authority_history is None:
-                authority_history = self.storage.read_all_events(self.run_id)
-            prior_ev = collect_consumed_authorities(authority_history).get(authority_id)
-        elif isinstance(arguments, Mapping):
-            # Detection is value-based and shape-agnostic (issue #1074): a spent
-            # authority nested inside the argument structure -- {"payment":
-            # {"auth_token": ...}}, an ordinary shape for a credentials tool --
-            # must be caught, not only one sitting under four hard-coded
-            # top-level field names, which the old scan missed. The scan is the
-            # shared helper the gate and gateway use, so the three enforcers
-            # cannot disagree about depth.
-            if authority_history is None:
-                authority_history = self.storage.read_all_events(self.run_id)
-            authority_id, prior_ev = find_consumed_authority(
-                arguments, collect_consumed_authorities(authority_history)
-            )
-        if authority_id is not None and prior_ev is not None:
-            # Allow live retry under same key with same authority
-            live_auth_match = (
-                existing is not None
-                and existing.status is ActionStatus.STARTED
-                and prior_ev is not None
-                and prior_ev.payload.get("via_action_id") == existing.action_id
-            )
-            if prior_ev is not None and not live_auth_match:
-                self.storage.append_event(
-                    self.run_id,
-                    EventType.GRANT_DENIED,
-                    {
-                        "grant_id": authority_id,
-                        "scope": prior_ev.payload.get("consumer_run_id", ""),
-                        "prior_action_id": prior_ev.payload.get("via_action_id", ""),
-                        "prior_status": "consumed",
-                        "attempted_key": key,
-                        "attempted_action_type": action_type,
-                        "authority_id": authority_id,
-                        "consumed_at_seq": prior_ev.sequence,
-                    },
-                )
-                raise LedgerError(
-                    f"Authority {authority_id!r} consumed at seq {prior_ev.sequence} by run {prior_ev.payload.get('consumer_run_id')!r}. Obtain a fresh authority."
-                )
-
-        # Authorization-bound budget (issue #413): derive the stable
-        # authorization bucket for this attempt. Unbound (None) means no
-        # budget to enforce, which keeps runs without authorization data
-        # byte-identical to today. The bucket is token-derived and
-        # ledger-anchored, so distinct fresh idempotency keys for the same
-        # resource (same invoice id) share the same counter and cannot
-        # bypass the cap by minting new keys (the #390 amplification fix).
-        #
-        # The bucket follows the identity the ledger has already decided this
-        # claim *is* (issue #1052). When this attempt defers to an existing
-        # record -- the caller held the idempotency key fixed, or the token
-        # fallback recognised a prior attempt -- the operation's identity is
-        # what was recorded at first claim, so the bucket is derived from
-        # that record's arguments rather than the incoming ones. Deriving it
-        # from the incoming arguments instead would make the bucket follow
-        # caller-controlled noise: one throwaway ``trace_id`` moved every
-        # retry into a fresh bucket at its full allowance, and the cap never
-        # bound.
-        #
-        # The resolved id is then *persisted* on the record rather than
-        # re-derived, because token derivation also reads the caller's
-        # ``volatile`` declaration, and a retry that changes either the
-        # arguments or that declaration would compute a different bucket from
-        # the same stored record. Pinning it once means a retry, its
-        # confirmation and its reconciliation all draw from one counter by
-        # construction, whatever the caller sends later. Records written
-        # before the field existed carry None and are re-derived here, which
-        # pins them at the first claim that sees them.
-        budget_arguments = existing.arguments if existing is not None else arguments
-        budget_auth_id = existing.budget_authorization_id if existing is not None else None
-        if budget_auth_id is None:
-            budget_auth_id = self._budget_authorization_id(
-                action_type, None, budget_arguments, volatile
+        target_key = key
+        if target_key is None:
+            target_key = idempotency_key(
+                action_type,
+                arguments,
+                scope=self.run_id if scoped_to_run else None,
+                volatile=volatile,
+                key=key,
             )
 
-        if existing is None:
-            # Refuse an over-cap attempt before anything is recorded, then
-            # count it only once the record is durable: a claim rejected by
-            # the digest check below must consume no slot, or the counter and
-            # the log disagree on how many attempts exist (issue #1168).
-            if budget_auth_id is not None:
-                self._budget_refuse_if_exhausted(action_type, budget_auth_id)
-            # Origin digest (issue #566): optional 64 hex, validated by Action.
-            # Fail closed on bad digest rather than storing garbage that
-            # forensic joins would then misattribute.
-            if origin_digest is not None:
-                import re as _re
+        caller_key = key
+        max_attempts = 5
+        for attempt in range(max_attempts):
+            retry = False
+            key = caller_key
+            with self.storage.atomic_claim(self.run_id, key=target_key):
+                # The resolution is shared with the retry-budget gate in the MCP
+                # intercept handler, which has to decide *before* a slot is opened
+                # whether to allow it. Doing the lookup twice in two places let the two
+                # readers disagree about what a claim would find (issue #1080).
+                resolved = self.resolve_claim(
+                    action_type,
+                    arguments,
+                    volatile=volatile,
+                    scoped_to_run=scoped_to_run,
+                    key=key,
+                )
+            key = resolved.key
+            rendered_key = _explicit_rendered
+            existing = resolved.existing
+            foreign = resolved.foreign
 
-                if not _re.fullmatch(r"[0-9a-f]{64}", origin_digest):
-                    raise LedgerError(
-                        f"origin_digest must be 64 lowercase hex, got {origin_digest!r}"
+            if existing is None and foreign is not None:
+                # The local log has no such action, but an unscoped key claims
+                # global identity: another run may already hold it (issue 34).
+                if foreign.status is ActionStatus.COMPLETED:
+                    # The effect already happened under this identity, wherever
+                    # it happened. Report it instead of duplicating it.
+                    return ActionOutcome(key=key, action=foreign, fresh=False)
+                if foreign.status in (ActionStatus.STARTED, ActionStatus.UNKNOWN):
+                    # Another run is mid-flight on the same identity and this
+                    # ledger cannot reconcile a foreign record (its outcome
+                    # belongs to that run's log), so refuse rather than guess.
+                    raise UnknownSideEffect(
+                        f"action {foreign.action_type!r} (key {key[:12]}...) has an "
+                        f"unresolved attempt recorded by another run; reconcile "
+                        f"that run before claiming the same unscoped identity."
                     )
-            action = Action(
-                run_id=self.run_id,
-                action_type=action_type,
-                dep_scope=dep_scope,
-                arguments=dict(arguments or {}),
-                arguments_hash=arguments_hash(arguments, volatile=volatile),
-                status=ActionStatus.STARTED,
-                started_at=utcnow(),
-                origin_digest=origin_digest,
-                budget_authorization_id=budget_auth_id,
-            )
-            self._record(
-                key,
-                action,
-                pinning=pinning,
-                grant=grant_clean,
-                origin_digest=origin_digest,
-                rendered_key=rendered_key,
-            )
-            if budget_auth_id is not None:
-                self._budget_commit_claim(action_type, budget_auth_id)
-            self._count_claim()
-            return ActionOutcome(key=key, action=action, fresh=True)
+                # FAILED or COMPENSATED elsewhere means no live effect stands
+                # in the way; this run may open its own slot.
 
-        if existing.status is ActionStatus.COMPLETED:
-            return ActionOutcome(key=key, action=existing, fresh=False)
+            # Single-use grants (#269): refuse resurrection of spent authority
+            # before anything fires. A live attempt carrying the same grant under
+            # the same key is an ordinary mid-flight retry and passes through.
+            grant_clean = normalize_grant(grant)
+            authority_history: Sequence[Event] | None = None
+            if grant_clean is not None:
+                authority_history = self.storage.read_all_events(self.run_id)
+                spent, grants_by_key = scan_grants(authority_history)
+                prior = spent.get(grant_clean["id"])
+                live_match = (
+                    existing is not None
+                    and existing.status is ActionStatus.STARTED
+                    and grants_by_key.get(key, {}).get("id") == grant_clean["id"]
+                )
+                if prior is not None and not live_match:
+                    denied = GrantDenied(grant_clean["id"], prior, key)
+                    self.storage.append_event(
+                        self.run_id,
+                        EventType.GRANT_DENIED,
+                        {
+                            "grant_id": grant_clean["id"],
+                            "scope": grant_clean["scope"],
+                            "prior_action_id": prior.action_id,
+                            "prior_status": prior.status,
+                            "attempted_key": key,
+                            "attempted_action_type": action_type,
+                        },
+                    )
+                    raise denied
 
-        if existing.status is ActionStatus.COMPENSATED:
-            # The effect was undone, so performing it again is legitimate.
-            # Same ordering as a fresh claim: refuse first, count once the
-            # record is durable (issue #1168).
-            if budget_auth_id is not None:
-                self._budget_refuse_if_exhausted(action_type, budget_auth_id)
-            action = existing.model_copy(
-                update={
-                    "status": ActionStatus.STARTED,
-                    "started_at": utcnow(),
-                    "result": None,
-                    "result_hash": None,
-                    "external_id": None,
-                    "budget_authorization_id": budget_auth_id,
-                }
-            )
-            self._record(key, action)
-            if budget_auth_id is not None:
-                self._budget_commit_claim(action_type, budget_auth_id)
-            self._count_claim()
-            return ActionOutcome(key=key, action=action, fresh=True)
+            # Authority resurrection via AUTHORITY_CONSUMED (issue #289b): a
+            # consumed authority must not be reused even with a fresh key or
+            # drifted arguments. The check mirrors the grant check but scans
+            # AUTHORITY_CONSUMED events. A live retry under the same key and
+            # authority is allowed, mirroring the grant live_match rule.
+            from continuum.gate import collect_consumed_authorities, find_consumed_authority
 
-        if existing.status is ActionStatus.FAILED:
-            if budget_auth_id is not None:
-                self._budget_refuse_if_exhausted(action_type, budget_auth_id)
-            action = existing.model_copy(
-                update={
-                    "status": ActionStatus.STARTED,
-                    "started_at": utcnow(),
-                    "budget_authorization_id": budget_auth_id,
-                }
-            )
-            self._record(key, action)
-            if budget_auth_id is not None:
-                self._budget_commit_claim(action_type, budget_auth_id)
-            self._count_claim()
-            return ActionOutcome(key=key, action=action, fresh=True)
+            authority_id = None
+            prior_ev = None
+            if grant_clean is not None:
+                authority_id = grant_clean["id"]
+                if authority_history is None:
+                    authority_history = self.storage.read_all_events(self.run_id)
+                prior_ev = collect_consumed_authorities(authority_history).get(authority_id)
+            elif isinstance(arguments, Mapping):
+                # Detection is value-based and shape-agnostic (issue #1074): a spent
+                # authority nested inside the argument structure -- {"payment":
+                # {"auth_token": ...}}, an ordinary shape for a credentials tool --
+                # must be caught, not only one sitting under four hard-coded
+                # top-level field names, which the old scan missed. The scan is the
+                # shared helper the gate and gateway use, so the three enforcers
+                # cannot disagree about depth.
+                if authority_history is None:
+                    authority_history = self.storage.read_all_events(self.run_id)
+                authority_id, prior_ev = find_consumed_authority(
+                    arguments, collect_consumed_authorities(authority_history)
+                )
+            if authority_id is not None and prior_ev is not None:
+                # Allow live retry under same key with same authority
+                live_auth_match = (
+                    existing is not None
+                    and existing.status is ActionStatus.STARTED
+                    and prior_ev is not None
+                    and prior_ev.payload.get("via_action_id") == existing.action_id
+                )
+                if prior_ev is not None and not live_auth_match:
+                    self.storage.append_event(
+                        self.run_id,
+                        EventType.GRANT_DENIED,
+                        {
+                            "grant_id": authority_id,
+                            "scope": prior_ev.payload.get("consumer_run_id", ""),
+                            "prior_action_id": prior_ev.payload.get("via_action_id", ""),
+                            "prior_status": "consumed",
+                            "attempted_key": key,
+                            "attempted_action_type": action_type,
+                            "authority_id": authority_id,
+                            "consumed_at_seq": prior_ev.sequence,
+                        },
+                    )
+                    raise LedgerError(
+                        f"Authority {authority_id!r} consumed at seq {prior_ev.sequence} by run {prior_ev.payload.get('consumer_run_id')!r}. Obtain a fresh authority."
+                    )
 
-        # STARTED or UNKNOWN: a previous attempt was interrupted.
-        if on_unknown is not None:
-            resolved = on_unknown(existing)
-            if resolved is not None:
-                # The resolution is a real decision and must outlive this call:
-                # persist it so the next claim (or intercept_action) and
-                # ledger.pending() reflect it instead of re-raising UnknownSideEffect.
-                self._record(resolved.key, resolved.action, EventType.ACTION_RECONCILED)
-                return resolved
+            # Authorization-bound budget (issue #413): derive the stable
+            # authorization bucket for this attempt. Unbound (None) means no
+            # budget to enforce, which keeps runs without authorization data
+            # byte-identical to today. The bucket is token-derived and
+            # ledger-anchored, so distinct fresh idempotency keys for the same
+            # resource (same invoice id) share the same counter and cannot
+            # bypass the cap by minting new keys (the #390 amplification fix).
+            #
+            # The bucket follows the identity the ledger has already decided this
+            # claim *is* (issue #1052). When this attempt defers to an existing
+            # record -- the caller held the idempotency key fixed, or the token
+            # fallback recognised a prior attempt -- the operation's identity is
+            # what was recorded at first claim, so the bucket is derived from
+            # that record's arguments rather than the incoming ones. Deriving it
+            # from the incoming arguments instead would make the bucket follow
+            # caller-controlled noise: one throwaway ``trace_id`` moved every
+            # retry into a fresh bucket at its full allowance, and the cap never
+            # bound.
+            #
+            # The resolved id is then *persisted* on the record rather than
+            # re-derived, because token derivation also reads the caller's
+            # ``volatile`` declaration, and a retry that changes either the
+            # arguments or that declaration would compute a different bucket from
+            # the same stored record. Pinning it once means a retry, its
+            # confirmation and its reconciliation all draw from one counter by
+            # construction, whatever the caller sends later. Records written
+            # before the field existed carry None and are re-derived here, which
+            # pins them at the first claim that sees them.
+            budget_arguments = existing.arguments if existing is not None else arguments
+            budget_auth_id = existing.budget_authorization_id if existing is not None else None
+            if budget_auth_id is None:
+                budget_auth_id = self._budget_authorization_id(
+                    action_type, None, budget_arguments, volatile
+                )
 
-        uncertain = existing.model_copy(
-            update={"status": ActionStatus.UNKNOWN, "side_effect_uncertain": True}
-        )
-        self._record(key, uncertain)
-        raise UnknownSideEffect(
-            f"action {existing.action_type!r} (key {key[:12]}...) was interrupted before its "
-            f"outcome was recorded; the side effect may or may not have occurred. "
-            f"Reconcile it before retrying.",
-            # The caller is being told to reconcile, so it needs the identity to
-            # reconcile *with*. Truncating it into the message was the only place
-            # it appeared, which left a recovering session unable to act on its
-            # own instruction (issue #367).
-            action_key=str(key),
-            action_id=uncertain.action_id,
+            # A correlation ID must pass the contract checks before any attempt,
+            # retry or not: the FAILED and COMPENSATED branches below settle it via
+            # model_copy, which skips field validators, so an unvalidated value
+            # ("  " or 129 chars) would survive into the hash-chained event and
+            # break every later replay of the run (review of #1680).
+            if correlation_id is not None:
+                correlation_id = validate_correlation_id(correlation_id)
+
+            if existing is None:
+                # Refuse an over-cap attempt before anything is recorded, then
+                # count it only once the record is durable: a claim rejected by
+                # the digest check below must consume no slot, or the counter and
+                # the log disagree on how many attempts exist (issue #1168).
+                if budget_auth_id is not None:
+                    self._budget_refuse_if_exhausted(action_type, budget_auth_id)
+                if origin_observation_digest is not None and origin_digest is None:
+                    origin_digest = origin_observation_digest
+                elif (
+                    origin_observation_digest is not None
+                    and origin_digest is not None
+                    and origin_observation_digest != origin_digest
+                ):
+                    raise LedgerError(
+                        "origin_digest and origin_observation_digest disagree: "
+                        f"{origin_digest!r} != {origin_observation_digest!r}"
+                    )
+                # Origin digest (issue #566, #1416): optional 64 hex, validated by Action.
+                # Fail closed on bad digest rather than storing garbage that
+                # forensic joins would then misattribute.
+                if origin_digest is not None:
+                    import re as _re
+
+                    if not _re.fullmatch(r"[0-9a-f]{64}", origin_digest):
+                        raise LedgerError(
+                            f"origin_digest must be 64 lowercase hex, got {origin_digest!r}"
+                        )
+                action = Action(
+                    run_id=self.run_id,
+                    action_type=action_type,
+                    dep_scope=dep_scope,
+                    arguments=dict(arguments or {}),
+                    arguments_hash=arguments_hash(arguments, volatile=volatile),
+                    status=ActionStatus.STARTED,
+                    started_at=utcnow(),
+                    origin_digest=origin_digest,
+                    origin_observation_digest=origin_digest,
+                    budget_authorization_id=budget_auth_id,
+                    correlation_id=correlation_id,
+                )
+                try:
+                    self._record(
+                        key,
+                        action,
+                        pinning=pinning,
+                        grant=grant_clean,
+                        origin_digest=origin_digest,
+                        origin_observation_digest=origin_digest,
+                        rendered_key=rendered_key,
+                        correlation_id=correlation_id,
+                        expected_sequence=resolved.head_sequence,
+                    )
+                except ConcurrentWriteError:
+                    conflict_outcome = self._handle_claim_conflict(
+                        action_type,
+                        arguments,
+                        volatile=volatile,
+                        scoped_to_run=scoped_to_run,
+                        key=caller_key,
+                        on_unknown=on_unknown,
+                    )
+                    if conflict_outcome is not None:
+                        return conflict_outcome
+                    if attempt == max_attempts - 1:
+                        raise
+                    retry = True
+                else:
+                    if budget_auth_id is not None:
+                        self._budget_commit_claim(action_type, budget_auth_id)
+                    self._count_claim()
+                    return ActionOutcome(key=key, action=action, fresh=True)
+
+            elif existing.status is ActionStatus.COMPLETED:
+                return ActionOutcome(key=key, action=existing, fresh=False)
+
+            elif existing.status is ActionStatus.COMPENSATED:
+                # The effect was undone, so performing it again is legitimate.
+                # Same ordering as a fresh claim: refuse first, count once the
+                # record is durable (issue #1168).
+                if budget_auth_id is not None:
+                    self._budget_refuse_if_exhausted(action_type, budget_auth_id)
+                settled_cid = (
+                    correlation_id if correlation_id is not None else existing.correlation_id
+                )
+                action = existing.model_copy(
+                    update={
+                        "status": ActionStatus.STARTED,
+                        "started_at": utcnow(),
+                        "result": None,
+                        "result_hash": None,
+                        "external_id": None,
+                        "budget_authorization_id": budget_auth_id,
+                        "correlation_id": settled_cid,
+                    }
+                )
+                try:
+                    self._record(
+                        key,
+                        action,
+                        correlation_id=settled_cid,
+                        expected_sequence=resolved.head_sequence,
+                    )
+                except ConcurrentWriteError:
+                    conflict_outcome = self._handle_claim_conflict(
+                        action_type,
+                        arguments,
+                        volatile=volatile,
+                        scoped_to_run=scoped_to_run,
+                        key=caller_key,
+                        on_unknown=on_unknown,
+                    )
+                    if conflict_outcome is not None:
+                        return conflict_outcome
+                    if attempt == max_attempts - 1:
+                        raise
+                    retry = True
+                else:
+                    if budget_auth_id is not None:
+                        self._budget_commit_claim(action_type, budget_auth_id)
+                    self._count_claim()
+                    return ActionOutcome(key=key, action=action, fresh=True)
+
+            elif existing.status is ActionStatus.FAILED:
+                if budget_auth_id is not None:
+                    self._budget_refuse_if_exhausted(action_type, budget_auth_id)
+                settled_cid = (
+                    correlation_id if correlation_id is not None else existing.correlation_id
+                )
+                action = existing.model_copy(
+                    update={
+                        "status": ActionStatus.STARTED,
+                        "started_at": utcnow(),
+                        "budget_authorization_id": budget_auth_id,
+                        "correlation_id": settled_cid,
+                    }
+                )
+                try:
+                    self._record(
+                        key,
+                        action,
+                        correlation_id=settled_cid,
+                        expected_sequence=resolved.head_sequence,
+                    )
+                except ConcurrentWriteError:
+                    conflict_outcome = self._handle_claim_conflict(
+                        action_type,
+                        arguments,
+                        volatile=volatile,
+                        scoped_to_run=scoped_to_run,
+                        key=caller_key,
+                        on_unknown=on_unknown,
+                    )
+                    if conflict_outcome is not None:
+                        return conflict_outcome
+                    if attempt == max_attempts - 1:
+                        raise
+                    retry = True
+                else:
+                    if budget_auth_id is not None:
+                        self._budget_commit_claim(action_type, budget_auth_id)
+                    self._count_claim()
+                    return ActionOutcome(key=key, action=action, fresh=True)
+
+            else:
+                # STARTED or UNKNOWN: a previous attempt was interrupted.
+                if on_unknown is not None:
+                    resolved_outcome = on_unknown(existing)
+                    if resolved_outcome is not None:
+                        # The resolution is a real decision and must outlive this call:
+                        # persist it so the next claim (or intercept_action) and
+                        # ledger.pending() reflect it instead of re-raising UnknownSideEffect.
+                        self._record(
+                            resolved_outcome.key,
+                            resolved_outcome.action,
+                            EventType.ACTION_RECONCILED,
+                        )
+                        return resolved_outcome
+
+                uncertain = existing.model_copy(
+                    update={"status": ActionStatus.UNKNOWN, "side_effect_uncertain": True}
+                )
+                with suppress(ConcurrentWriteError):
+                    # Guarded by the folded head, as every other claim write is:
+                    # if the holder settled between our fold and this append,
+                    # the marking must be dropped rather than overwrite a
+                    # recorded outcome with "uncertain" (#1889).
+                    self._record(key, uncertain, expected_sequence=resolved.head_sequence)
+                raise UnknownSideEffect(
+                    f"action {existing.action_type!r} (key {key[:12]}...) was interrupted before its "
+                    f"outcome was recorded; the side effect may or may not have occurred. "
+                    f"Reconcile it before retrying.",
+                    # The caller is being told to reconcile, so it needs the identity to
+                    # reconcile *with*. Truncating it into the message was the only place
+                    # it appeared, which left a recovering session unable to act on its
+                    # own instruction (issue #367).
+                    action_key=str(key),
+                    action_id=uncertain.action_id,
+                )
+
+            if retry:
+                continue
+
+        raise ConcurrentWriteError(
+            f"run {self.run_id!r} claim lost concurrency race {max_attempts} times"
         )
 
     @_single_writer
@@ -1288,6 +1734,7 @@ class ActionLedger:
         external_id: str | None = None,
         result: Mapping[str, Any] | None = None,
         consumed_inputs: ConsumedInputs | Mapping[str, Any] | None = None,
+        correlation_id: str | None = None,
     ) -> Action:
         """Record that the effect succeeded.
 
@@ -1325,6 +1772,14 @@ class ActionLedger:
                 f"(continuum_reconcile_action over MCP), which records the evidence "
                 f"and the note alongside the correction."
             )
+        if correlation_id is not None:
+            correlation_id = validate_correlation_id(correlation_id)
+            if existing.correlation_id is not None and existing.correlation_id != correlation_id:
+                raise LedgerError(
+                    f"correlation_id mismatch: attempt was claimed with {existing.correlation_id!r}, "
+                    f"completion provided {correlation_id!r}"
+                )
+        settled_cid = correlation_id if correlation_id is not None else existing.correlation_id
         settled_external = external_id if external_id is not None else existing.external_id
         settled_result = dict(result) if result is not None else existing.result
         normalized = _normalize_consumed_inputs(consumed_inputs)
@@ -1344,9 +1799,10 @@ class ActionLedger:
                 "completed_at": utcnow(),
                 "side_effect_uncertain": False,
                 "consumed_inputs": settled_consumed,
+                "correlation_id": settled_cid,
             }
         )
-        recorded = self._record(key, action)
+        recorded = self._record(key, action, correlation_id=settled_cid)
         # Both the completion counter and the settlement drawdown belong to a
         # genuine settlement of an in-flight claim, so both are gated on the
         # pre-call status being STARTED. Re-reporting an already ``COMPLETED``
@@ -1423,6 +1879,7 @@ class ActionLedger:
         result: Mapping[str, Any] | None = None,
         note: str = "",
         consumed_inputs: ConsumedInputs | Mapping[str, Any] | None = None,
+        correlation_id: str | None = None,
     ) -> Action:
         """Resolve an uncertain action using evidence from the outside world.
 
@@ -1445,6 +1902,14 @@ class ActionLedger:
         never erase the receipt proving it did.
         """
         key, existing = self._require(key)
+        if correlation_id is not None:
+            correlation_id = validate_correlation_id(correlation_id)
+            if existing.correlation_id is not None and existing.correlation_id != correlation_id:
+                raise LedgerError(
+                    f"correlation_id mismatch: attempt was claimed with {existing.correlation_id!r}, "
+                    f"reconcile provided {correlation_id!r}"
+                )
+        settled_cid = correlation_id if correlation_id is not None else existing.correlation_id
         if occurred:
             # Fall back to what is already recorded rather than overwriting with
             # None. Confirming an effect occurred must never be the reason its
@@ -1470,6 +1935,7 @@ class ActionLedger:
                     "side_effect_uncertain": False,
                     "last_error": note or existing.last_error,
                     "consumed_inputs": settled_consumed,
+                    "correlation_id": settled_cid,
                 }
             )
         else:
@@ -1482,9 +1948,12 @@ class ActionLedger:
                     "side_effect_uncertain": False,
                     "last_error": note or "reconciliation found no external effect",
                     "consumed_inputs": ConsumedInputs(),
+                    "correlation_id": settled_cid,
                 }
             )
-        recorded = self._record(key, action, EventType.ACTION_RECONCILED)
+        recorded = self._record(
+            key, action, EventType.ACTION_RECONCILED, correlation_id=settled_cid
+        )
         # Settlement drawdown (issue #413): the claim pinned the bucket onto
         # this record, so settle against the same one (issue #1052). Two guards
         # narrow it to the one case that actually settles a landed effect:
@@ -1616,6 +2085,13 @@ class ActionLedger:
             )
         return hits
 
+    def get_memory_provenance(self, record_key: str) -> dict[str, Any] | None:
+        """Forensic lookup walking ``record_key`` back to its originating observation (issue #1416).
+
+        Calls :func:`get_memory_provenance` scoped to this ledger's run.
+        """
+        return get_memory_provenance(self.storage, record_key, run_id=self.run_id)
+
     def _require(self, key: str) -> tuple[str, Action]:
         """Resolve ``key`` to its stored key and action, or explain what is wrong.
 
@@ -1623,17 +2099,30 @@ class ActionLedger:
         to record its settlement under the key the fold uses, not under whatever
         identifier the caller happened to hold (issue #367).
 
-        The message names both identifier spaces. The previous wording,
+        The message names every identifier space. The previous wording,
         ``no action recorded for key <prefix>...``, left a caller that had passed
         a perfectly valid ``action_id`` with no way to tell that it had reached
-        for the wrong identifier rather than a nonexistent action.
+        for the wrong identifier rather than a nonexistent action. The rendered
+        key the gate instructs a caller to claim is accepted too, so a miss now
+        genuinely means nothing was recorded under it; an ambiguous rendered key,
+        one naming several actions, says so and points at the ``action_id``
+        instead of reading like a typo.
         """
         resolved = self.resolve_key(key)
         if resolved is None:
+            ambiguous = self._rendered_key_index().get(key)
+            if ambiguous and len(ambiguous) > 1:
+                raise LedgerError(
+                    f"the rendered key {key!r} names {len(ambiguous)} different "
+                    f"actions in run {self.run_id!r}, which hashed to separate "
+                    f"ledger keys, so it cannot settle one of them. Pass the "
+                    f"action_id instead: `continuum actions {self.run_id}` lists them."
+                )
             known = len(self._replay())
             raise LedgerError(
                 f"no action in run {self.run_id!r} matches {key[:16]!r} as either an "
-                f"idempotency key or an action_id ({known} action(s) recorded). "
+                f"idempotency key or an action_id, or as the rendered key the gate "
+                f"told you to claim ({known} action(s) recorded). "
                 f"List them with `continuum actions {self.run_id}` or "
                 f"continuum_list_actions, and pass the action_key or action_id from there."
             )
@@ -1709,3 +2198,244 @@ def forensic_join_across_runs(storage: Storage, record_key: str) -> list[dict[st
                 }
             )
     return hits
+
+
+def get_memory_provenance(
+    storage: Storage,
+    record_key: str,
+    *,
+    run_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Forensic lookup walking a memory record key back to its originating observation (issue #1416).
+
+    Walks backward from a memory record key to the initiating observation event
+    in the hash-chained log. Also identifies sibling records generated from the
+    same contaminated observation across runs.
+
+    When ``run_id`` is supplied, the primary record search is scoped to that run.
+    Otherwise, all runs in ``storage`` are searched.
+
+    Returns a dict with:
+        - ``record_key``: the searched record key
+        - ``rendered_key``: full stored rendered key
+        - ``run_id``: run where the target record was found
+        - ``action``: Action instance of the target record
+        - ``origin_digest``: SHA-256 digest of the originating observation (or None)
+        - ``origin_observation_digest``: alias for origin_digest
+        - ``observation_event``: initiating Event (PERCEPTION_OBSERVED, etc.) or None
+        - ``sibling_records``: list of other rendered keys sharing this origin_digest
+        - ``sibling_actions``: list of other Action instances sharing this origin_digest
+        - ``skipped_runs``: run ids that could not be read, so the answer is partial
+
+    A short key is matched by rank, not by first hit: an exact rendered key or
+    action id wins, then a namespace suffix such as ``mem:t:record_1``, and a
+    bare substring only when it is the sole survivor. Two candidates at the
+    best rank raise :class:`LedgerError` rather than blaming one of them, since
+    guessing is exactly the failure a forensic lookup must not make.
+
+    Returns ``None`` when no action matches ``record_key``.
+    """
+    from continuum.security.hashing import stable_hash as _sh
+
+    runs_to_scan = [run_id] if run_id is not None else [r.run_id for r in storage.list_runs()]
+
+    target_hit: dict[str, Any] | None = None
+    actions_by_id: dict[str, tuple[str, str, Action, str | None, str]] = {}
+    observations_by_run: dict[str, dict[str, Any]] = {}
+    # Runs we could not read at all. A corrupted or tampered log used to
+    # vanish from the answer silently, which is the worst failure mode for a
+    # forensic lookup: the caller gets a confident partial result and never
+    # learns a run was unreadable (#1416).
+    skipped_runs: list[str] = []
+
+    def _scan_run(rid: str) -> None:
+        """Fold one run's action events into ``actions_by_id`` and index its observations."""
+        try:
+            events = list(storage.read_all_events(rid))
+        except Exception:
+            skipped_runs.append(rid)
+            return
+
+        obs_map = observations_by_run.setdefault(rid, {})
+        for ev in events:
+            if ev.type == EventType.PERCEPTION_OBSERVED:
+                with suppress(Exception):
+                    obs_map.setdefault(_sh(dict(ev.payload)), ev)
+                ch = ev.payload.get("content_hash")
+                if isinstance(ch, str):
+                    obs_map.setdefault(ch, ev)
+                if getattr(ev, "event_id", None):
+                    obs_map.setdefault(ev.event_id, ev)
+
+            if ev.type in _ACTION_EVENT_TYPES:
+                payload = dict(ev.payload)
+                raw_rendered = payload.get("rendered_key")
+                raw_key = payload.get("key") or ""
+                try:
+                    act = Action.model_validate(payload["action"])
+                except Exception:
+                    continue
+                digest = (
+                    payload.get("origin_observation_digest")
+                    or payload.get("origin_digest")
+                    or getattr(act, "origin_observation_digest", None)
+                    or getattr(act, "origin_digest", None)
+                )
+
+                existing = actions_by_id.get(act.action_id)
+                if isinstance(raw_rendered, str) and raw_rendered:
+                    rendered = raw_rendered
+                elif existing and existing[1]:
+                    rendered = existing[1]
+                else:
+                    rendered = str(raw_key)
+
+                actions_by_id[act.action_id] = (rid, rendered, act, digest, str(raw_key))
+
+    for rid in runs_to_scan:
+        _scan_run(rid)
+
+    # Resolve the target action, ranking matches so an ambiguous short key
+    # cannot pick a record by insertion order. ``record_1`` is a substring of
+    # ``mem:t:record_10``, and a first-hit scan would blame record_10's
+    # observation and its siblings, which is precisely the misattribution a
+    # forensic lookup exists to avoid (#1416).
+    def _match_rank(act: Action, rendered: str, raw_key: str) -> int | None:
+        """Rank a candidate from 0 (exact) to 2 (substring); None when it does not match."""
+        if record_key in (rendered, act.action_id, raw_key):
+            return 0
+        # A namespace suffix such as ``mem:t:record_1`` is an exact identity in
+        # the caller's own vocabulary, so it outranks a bare substring.
+        if rendered.rsplit(":", 1)[-1] == record_key:
+            return 1
+        if act.arguments and act.arguments.get("record_key") == record_key:
+            return 1
+        if record_key in rendered or (act.arguments and record_key in str(act.arguments)):
+            return 2
+        return None
+
+    ranked: list[tuple[int, str, str, Action, str | None]] = []
+    for rid, rendered, act, digest, raw_key in actions_by_id.values():
+        rank = _match_rank(act, rendered, raw_key)
+        if rank is not None:
+            ranked.append((rank, rid, rendered, act, digest))
+
+    if ranked:
+        # Only a sole survivor at the best rank is a defensible target.
+        best = min(rank for rank, *_ in ranked)
+        best_hits = [hit for hit in ranked if hit[0] == best]
+        if len(best_hits) > 1:
+            keys = ", ".join(sorted(f"{h[1]}:{h[2]}" for h in best_hits))
+            runs = sorted({h[1] for h in best_hits})
+            hint = (
+                f"the key exists in runs {runs}; pass run_id"
+                if len(runs) > 1
+                else "pass the full rendered key or an action id"
+            )
+            raise LedgerError(
+                f"record key {record_key!r} is ambiguous: it matches {len(best_hits)} "
+                f"actions ({keys}); {hint} to disambiguate the forensic lookup"
+            )
+        _, rid, rendered, act, digest = best_hits[0]
+        target_hit = {
+            "run_id": rid,
+            "rendered_key": rendered,
+            "action": act,
+            "origin_digest": digest,
+        }
+
+    # Fallback: consult the action index on engines that maintain one. Gated
+    # on the capability flag rather than hasattr, because every Storage
+    # subclass inherits the no-op foreign_action; the flag is the contract.
+    # The index is keyed by the full idempotency key (a 64-hex stable hash),
+    # so a caller's partial record key cannot address a row: skip the lookup
+    # for anything that is not a full key, and keep the run scope so a scoped
+    # lookup cannot return another run's action.
+    if (
+        target_hit is None
+        and getattr(storage, "supports_action_index", False)
+        and _IDEMPOTENCY_KEY_PATTERN.fullmatch(record_key)
+    ):
+        try:
+            foreign = storage.foreign_action(record_key, exclude_run="")
+            if foreign is not None and (run_id is None or foreign.run_id == run_id):
+                digest = foreign.origin_observation_digest or foreign.origin_digest
+                target_hit = {
+                    "run_id": foreign.run_id,
+                    "rendered_key": record_key,
+                    "action": foreign,
+                    "origin_digest": digest,
+                }
+        except CorruptedRecord:
+            # A row that fails its integrity check is evidence, not noise: the
+            # caller is doing forensics and must see that a run was unreadable
+            # instead of receiving a silently incomplete answer.
+            skipped_runs.append(run_id or "(action_index)")
+        except Exception:
+            pass
+
+    if target_hit is None:
+        if skipped_runs:
+            runs_str = ", ".join(sorted(set(skipped_runs)))
+            raise LedgerError(
+                f"lookup for record key {record_key!r} could not read runs ({runs_str})"
+            )
+        return None
+
+    target_digest = target_hit["origin_digest"]
+    target_action = target_hit["action"]
+    target_rendered = target_hit["rendered_key"]
+    target_rid = target_hit["run_id"]
+
+    if not target_digest:
+        return {
+            "record_key": record_key,
+            "rendered_key": target_rendered,
+            "run_id": target_rid,
+            "action": target_action,
+            "origin_digest": None,
+            "origin_observation_digest": None,
+            "observation_event": None,
+            "sibling_records": [],
+            "sibling_actions": [],
+            "skipped_runs": sorted(set(skipped_runs)),
+        }
+
+    # If run_id was provided, scan all other runs for cross-run observations and siblings
+    all_runs = [r.run_id for r in storage.list_runs()]
+    for rid in all_runs:
+        if rid not in runs_to_scan:
+            _scan_run(rid)
+
+    # Locate originating observation event, prioritizing the target run's own observation
+    obs_ev = observations_by_run.get(target_rid, {}).get(target_digest)
+    if obs_ev is None:
+        for obs_map in observations_by_run.values():
+            if target_digest in obs_map:
+                obs_ev = obs_map[target_digest]
+                break
+
+    # Collect sibling actions across all scanned runs
+    sibling_records: list[str] = []
+    sibling_actions: list[Action] = []
+    seen_action_ids: set[str] = {target_action.action_id}
+
+    for _rid, rend, act, d, _raw in actions_by_id.values():
+        if d == target_digest and act.action_id not in seen_action_ids:
+            seen_action_ids.add(act.action_id)
+            if rend:
+                sibling_records.append(rend)
+            sibling_actions.append(act)
+
+    return {
+        "record_key": record_key,
+        "rendered_key": target_rendered,
+        "run_id": target_rid,
+        "action": target_action,
+        "origin_digest": target_digest,
+        "origin_observation_digest": target_digest,
+        "observation_event": obs_ev,
+        "sibling_records": sorted(set(sibling_records)),
+        "sibling_actions": sibling_actions,
+        "skipped_runs": sorted(set(skipped_runs)),
+    }

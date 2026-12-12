@@ -308,25 +308,38 @@ def build_attempt_lesson(
         created_at=created,
     )
     while _lesson_total_bytes(lesson) > 2048:
+        prev_bytes = _lesson_total_bytes(lesson)
         fields = ["falsified", "env_delta", "next_avoid"]
         largest = max(fields, key=lambda name: len(getattr(lesson, name)))
         current = getattr(lesson, largest)
-        if not current:
-            if lesson.source_evidence:
-                trimmed = list(lesson.source_evidence)
-                trimmed = (
-                    trimmed[:-1]
-                    if len(trimmed) > 1
-                    else [trimmed[0][: max(len(trimmed[0]) // 2, 0)]]
-                )
-                lesson = lesson.model_copy(update={"source_evidence": trimmed})
-                continue
+        if current:
+            truncated = current[: max(len(current) // 2, 0)]
+            lesson = lesson.model_copy(update={largest: truncated})
+        elif lesson.source_evidence:
+            trimmed = list(lesson.source_evidence)
+            trimmed = (
+                trimmed[:-1]
+                if len(trimmed) > 1
+                else [trimmed[0][: max(len(trimmed[0]) // 2, 0)]]
+            )
+            # Drop empty remnants so the trim makes progress instead of
+            # spinning on a single empty string (issue #1966).
+            trimmed = [s for s in trimmed if s]
+            lesson = lesson.model_copy(update={"source_evidence": trimmed})
+        elif lesson.scar_action_ids:
+            scars = [s for s in lesson.scar_action_ids if s]
+            if len(scars) > 1:
+                scars = scars[:-1]
+            elif scars:
+                shrunk = scars[0][: max(len(scars[0]) // 2, 0)]
+                scars = [shrunk] if shrunk else []
+            lesson = lesson.model_copy(update={"scar_action_ids": scars})
+        else:
             break
-        truncated = current[: max(len(current) // 2, 0)]
-        lesson = lesson.model_copy(update={largest: truncated})
+        if _lesson_total_bytes(lesson) >= prev_bytes:
+            # No progress: stop rather than spin forever.
+            break
         if _lesson_total_bytes(lesson) <= 2048:
-            break
-        if all(len(getattr(lesson, name)) == 0 for name in fields) and not lesson.source_evidence:
             break
     return lesson
 

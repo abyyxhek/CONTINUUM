@@ -269,6 +269,53 @@ async def test_record_plan_upserts_units_and_rejects_bad_payloads(
             },
             context=_ctx(TEST_CLIENT),
         )
+    with pytest.raises(ToolError, match="each unit must be an object"):
+        server._tool_manager._tools["continuum_record_plan"].fn(
+            "run_1",
+            "plan-a",
+            ["not-an-object"],
+            ctx=_ctx(TEST_CLIENT),
+        )
+    with pytest.raises(ToolError, match="unit id must be non-empty"):
+        await server.call_tool(
+            "continuum_record_plan",
+            {
+                "run_id": "run_1",
+                "plan_id": "plan-a",
+                "units": [{"id": "   ", "title": "a"}],
+            },
+            context=_ctx(TEST_CLIENT),
+        )
+    with pytest.raises(ToolError, match="title must be a string"):
+        await server.call_tool(
+            "continuum_record_plan",
+            {
+                "run_id": "run_1",
+                "plan_id": "plan-a",
+                "units": [{"id": "u1", "title": 123}],
+            },
+            context=_ctx(TEST_CLIENT),
+        )
+    with pytest.raises(ToolError, match="depends_on must be a list"):
+        await server.call_tool(
+            "continuum_record_plan",
+            {
+                "run_id": "run_1",
+                "plan_id": "plan-a",
+                "units": [{"id": "u1", "title": "a", "depends_on": "u0"}],
+            },
+            context=_ctx(TEST_CLIENT),
+        )
+    with pytest.raises(ToolError, match="depends_on entries must be non-empty strings"):
+        await server.call_tool(
+            "continuum_record_plan",
+            {
+                "run_id": "run_1",
+                "plan_id": "plan-a",
+                "units": [{"id": "u1", "title": "a", "depends_on": ["   "]}],
+            },
+            context=_ctx(TEST_CLIENT),
+        )
 
 
 @pytest.mark.asyncio
@@ -501,6 +548,24 @@ async def test_recording_progress_for_an_unknown_run_without_a_goal_fails(
             {"run_id": "ghost", "completed": 1},
             context=_ctx(TEST_CLIENT),
         )
+
+
+@pytest.mark.asyncio
+async def test_read_only_tools_say_the_run_does_not_exist(
+    server_ctx: tuple[Any, Any],
+) -> None:
+    """A mistyped run id must reach the caller as "no such run".
+
+    The read-only tools are what an agent calls first after an interruption.
+    Without the refusal conversion, mcp 2.1.0 reduces RunNotFound to the bare
+    "Error executing tool <name>", which gives no hint that the id is wrong.
+    """
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    server, _ = server_ctx
+    for tool in ("continuum_validate", "continuum_resume", "continuum_list_actions"):
+        with pytest.raises(ToolError, match="no such run: 'ghost'"):
+            await server.call_tool(tool, {"run_id": "ghost"}, context=_ctx(TEST_CLIENT))
 
 
 @pytest.mark.asyncio

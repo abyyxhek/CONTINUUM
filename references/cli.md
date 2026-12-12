@@ -29,6 +29,7 @@ continuum merge <run_id> --reason "..."          # merge child run into parent a
 continuum restore <run_id> --reason "..."        # restore run to anchor checkpoint. mutates
                                                  #   [--to <id|version|seq> | --anchor N | --to-recovery-anchor]
 continuum compact <run_id>                       # archive pre-anchor log prefix. mutates
+continuum conformance --url <endpoint>          # wire protocol conformance runner against HTTP endpoint
 continuum precompact <run_id>                    # checkpoint before context compaction. mutates
 continuum rewind <run_id> --to <checkpoint>      # revert workspace and projection [--force] [--dry-run]
 continuum observe                                # record one tool completion (hook). mutates
@@ -36,16 +37,22 @@ continuum notify-test [run_id]                  # probe webhook wiring without a
 continuum gate                                   # pre-tool-use verdict: allow or deny
 continuum briefing                               # session-start context injection
 continuum gateway --port 8765                    # enforcing proxy for registered upstreams. mutates
+continuum daemon --port 8765                     # background gateway daemon
 continuum hooks install <client> [--with-gate]   # wire a coding CLI (claude-code, gemini, codex)
+continuum agents install --target <ide>          # render IDE instruction files from one source
+continuum agents check [--all]                   # fail when a target drifted from its source
+continuum agents remove --target <ide>           # remove only generated targets. mutates
+continuum agents list                            # list targets and the file each IDE reads
+continuum doctor [--deep]                        # per-IDE wiring, staleness and read-only state
 continuum mcp install [--scope project]          # register the MCP server, resolved absolute. mutates
 continuum mcp remove                             # remove the registration install wrote. mutates
+continuum mcp doctor --timeout 15                 # diagnose host connection failures. read-only
 continuum health <run_id>                        # advisory prefix-trust health check
-continuum providers list <run_id>                # configured resume-time observers
-continuum providers check <run_id>               # resolve them as resume would [--json]
-continuum providers add <run_id> --provider <n>  # trust an observer at resume. mutates
-continuum providers remove <run_id> [--all]      # retract configured observers. mutates
+continuum policy-review [run_id]                 # advisory recovery-history report by action type
 continuum impact <run_id> --evidence <id>        # downstream impact of an evidence item
 continuum provenance <run_id>                    # show provenance DAG
+continuum evidence-chain <run_id>                # correlate actions with tool observations
+      [--action-key <k>] [--correlation-id <id>] [--unmatched-only]
 continuum report --trajectory <run_id>           # claims, uncertain side effects, scar rate, stall sites
 continuum record-plan <run_id> --plan-id <id>    # record structured plan upsert. mutates
 continuum export-evidence <run_id>               # export evidence as JSON lines
