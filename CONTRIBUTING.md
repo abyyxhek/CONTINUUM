@@ -162,6 +162,13 @@ pip install -e ".[browser]"     # BrowserAdapter; run playwright install chromiu
 pip install -e ".[kubernetes]"  # KubernetesAdapter; kubectl and a cluster are external
 ```
 
+For CI-equivalent test coverage, also install the `otel` extra
+(`pip install -e ".[dev,otel]"`): the CI test job installs `[dev,otel]`
+(see `.github/workflows/ci.yml`), while a dev-only install has no
+`opentelemetry-sdk`, so `tests/test_otel_span_processor.py` is skipped
+wholesale by `pytest.importorskip` and a local full-suite run is not the
+same result set CI runs.
+
 On **Windows PowerShell**, use the same steps with these commands instead:
 
 ```powershell
@@ -187,18 +194,38 @@ Local CONTINUUM data lives in `.continuum/` (budgets, local `*.db` files). It is
 ## Running the Tests
 
 ```bash
-# All tests (with coverage)
+# All tests
 pytest
+
+# All tests in parallel (pytest-xdist, from the dev extra). This is the
+# command CI runs and the fast way to run the full suite locally: a serial
+# full run takes roughly 9 minutes on an M-series Mac. For CI-equivalent
+# coverage install .[dev,otel] first (see Setup): with only the dev extra
+# the OTel span-processor tests skip.
+pytest -n auto --tb=short -q
 
 # Skip coverage, faster feedback loop
 pytest --no-cov --tb=short
 
-# A specific test file
+# A specific test file (serial; worker startup is not worth it for one file)
 pytest tests/test_events.py -v
 
 # Property-based tests (hypothesis) - slow, good before PRs
 pytest tests/test_hashing.py tests/test_models.py -v
 ```
+
+Serial stays the default on purpose: `addopts` in `pyproject.toml` carries no
+worker count, so a plain `pytest` runs in one process, in collection order.
+That keeps output deterministic, makes a single failing test reproduce exactly
+when you rerun it, and avoids paying worker startup on one-file runs. With
+`-n auto`, xdist spreads tests over one worker per CPU core, so execution and
+reported order vary between runs and the summary is grouped by worker: a
+failure you only see in a parallel run should be rerun serially (the single
+test or file) before you debug it. On a machine with few cores `-n auto` gains
+little, and you can cap it instead, for example `-n 2`. The parallel run is
+CI-equivalent only with the `otel` extra installed (`.[dev,otel]`, see
+[Setup](#setup)); a dev-only install skips
+`tests/test_otel_span_processor.py`, which CI runs.
 
 ### Documentation guards
 

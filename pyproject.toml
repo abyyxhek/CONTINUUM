@@ -199,6 +199,11 @@ warn_required_dynamic_aliases = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+# No worker count here on purpose: a plain `pytest` stays serial and in
+# collection order (deterministic output, exact single-test reruns, no worker
+# startup on one-file runs). For the full suite locally, pass `-n auto`
+# explicitly (pytest-xdist, in the dev extra); CI does exactly that. See
+# "Running the Tests" in CONTRIBUTING.md.
 addopts = "-q --strict-markers"
 markers = [
     "slow: integration test that takes more than about 2 seconds. Deselect it during development with `pytest -m 'not slow'`; CI runs the suite unfiltered.",
