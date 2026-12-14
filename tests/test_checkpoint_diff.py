@@ -6,13 +6,20 @@ import io
 import json
 from pathlib import Path
 
+import pytest
+
 from continuum.actions import ActionLedger
 from continuum.checkpoint import CheckpointManager
-from continuum.checkpoint.diff import compare_checkpoints, render_checkpoint_diff
+from continuum.checkpoint.diff import (
+    _RewindPreviewStorageView,
+    compare_checkpoints,
+    render_checkpoint_diff,
+)
 from continuum.cli import ExitCode, main
 from continuum.events import EventType
-from continuum.models import Run
+from continuum.models import Goal, Progress, Run, SemanticState, StateCheckpoint
 from continuum.storage import SQLiteStorage
+from continuum.storage.base import RunNotFound
 
 
 def _run_cli(*argv: str) -> tuple[int, str, str]:
@@ -154,3 +161,122 @@ def test_cli_diff_checkpoint_json_and_legacy_version_diff(tmp_path: Path) -> Non
     )
     assert code_miss == ExitCode.NOT_FOUND
     assert "no checkpoint" in err_miss
+
+
+def _state(sequence: int, completed: int) -> SemanticState:
+    return SemanticState(
+        run_id="run_1",
+        goal=Goal(description="ship the thing"),
+        progress=Progress(total=100, completed=completed),
+        source_sequence=sequence,
+    )
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> SQLiteStorage:
+    storage = SQLiteStorage(str(tmp_path / "preview.db"))
+    storage.create_run(Run(run_id="run_1", goal="ship the thing"))
+    for word in ("one", "two", "three"):
+        storage.append_event("run_1", EventType.RUN_STARTED, {"goal": word})
+    storage.put_version(_state(1, 10))
+    storage.put_version(_state(3, 30))
+    storage.put_checkpoint(StateCheckpoint(run_id="run_1", version=0, state=_state(1, 10)))
+    storage.put_checkpoint(StateCheckpoint(run_id="run_1", version=1, state=_state(3, 30)))
+    yield storage
+    storage.close()
+
+
+@pytest.fixture
+def target(store: SQLiteStorage) -> StateCheckpoint:
+    # The first checkpoint: history stops at sequence 1.
+    return store.list_checkpoints("run_1")[0]
+
+
+@pytest.fixture
+def view(store: SQLiteStorage, target: StateCheckpoint) -> _RewindPreviewStorageView:
+    return _RewindPreviewStorageView(store, "run_1", target)
+
+
+def test_reads_are_forwarded(view: _RewindPreviewStorageView, store: SQLiteStorage) -> None:
+    run = store.get_run("run_1")
+    assert view.get_run("run_1") == run
+    assert view.get_active_run() == run
+    assert list(view.list_runs()) == [run]
+    assert view.close() is None
+    # Closing the view is the view's own lifetime: the store behind it stays
+    # open, or every later reader of the run loses access (#2474).
+    assert store.get_run("run_1") == run
+    assert len(store.read_events("run_1")) == 3
+
+
+def test_another_run_is_not_found(view: _RewindPreviewStorageView) -> None:
+    with pytest.raises(RunNotFound):
+        view.get_run("run_2")
+
+
+def test_history_stops_at_the_target_checkpoint(
+    view: _RewindPreviewStorageView, store: SQLiteStorage
+) -> None:
+    assert view.last_sequence("run_1") == 1
+    assert len(view.read_events("run_1")) == 1
+    # An explicit upto above the cap is still capped; below it is honoured.
+    assert len(view.read_events("run_1", upto=99)) == 1
+    assert len(view.read_events("run_1", upto=0)) == 0
+    # Archived history is forwarded with the same cap: nothing was compacted here,
+    # so it matches the inner store asked for the capped sequence.
+    assert list(view.read_archived_events("run_1", upto=99)) == list(
+        store.read_archived_events("run_1", upto=1)
+    )
+    # The inner store is untouched by the projection.
+    assert len(store.read_events("run_1")) == 3
+
+
+def test_versions_stop_at_the_target_checkpoint(view: _RewindPreviewStorageView) -> None:
+    assert view.list_versions("run_1") == [0]
+    assert view.latest_version("run_1").progress.completed == 10
+    assert view.latest_version("run_2") is None
+    assert view.get_version("run_1", 0).progress.completed == 10
+
+
+def test_checkpoints_stop_at_the_target_checkpoint(
+    view: _RewindPreviewStorageView, target: StateCheckpoint
+) -> None:
+    assert [cp.version for cp in view.list_checkpoints("run_1")] == [0]
+    assert view.latest_checkpoint("run_1") == target
+    assert view.get_checkpoint(target.checkpoint_id) == target
+
+
+def test_integrity_and_read_only_writes(view: _RewindPreviewStorageView) -> None:
+    report = view.verify_events("run_1")
+    assert report.ok is True
+    # A wrapper that skipped verification and returned an empty report would
+    # also be ok, so pin that the chain was walked.
+    assert report.checked == 3
+
+    with pytest.raises(NotImplementedError):
+        view.create_run(Run(run_id="run_2", goal="another"))
+    with pytest.raises(NotImplementedError):
+        view.create_run_started(Run(run_id="run_3", goal="another"))
+    with pytest.raises(NotImplementedError):
+        view.update_run(Run(run_id="run_1", goal="changed"))
+    with pytest.raises(NotImplementedError):
+        view.append_event("run_1", EventType.RUN_STARTED, {})
+    with pytest.raises(NotImplementedError):
+        view.put_version(_state(9, 90))
+    with pytest.raises(NotImplementedError):
+        view.put_checkpoint(StateCheckpoint(run_id="run_1", state=_state(9, 90)))
+    with pytest.raises(NotImplementedError):
+        view.delete_checkpoint("checkpoint_x")
+
+
+def test_a_tampered_chain_fails_the_view_report(
+    view: _RewindPreviewStorageView, store: SQLiteStorage
+) -> None:
+    store._connection.execute(
+        "UPDATE events SET payload = ? WHERE run_id = ? AND sequence = ?",
+        ('{"goal": "tampered"}', "run_1", 2),
+    )
+    store._connection.commit()
+    report = view.verify_events("run_1")
+    assert report.ok is False
+    assert report.violations
