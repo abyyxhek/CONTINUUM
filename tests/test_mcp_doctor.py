@@ -1493,3 +1493,41 @@ def test_find_registration_reads_a_global_registration_as_user_scope(
     assert found is not None
     assert found["scope"] == "user", "a cursor global registration is user-wide, not local"
     assert found["baked_client"] == "global-name"
+
+
+# --- _entry_at config-error refusal (#2452) ---------------------------------- #
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param('{"mcpServers": []}', id="servers-container-is-a-list"),
+        pytest.param('{"mcpServers": "not-an-object"}', id="servers-container-is-a-string"),
+    ],
+)
+def test_an_entry_in_a_malformed_servers_container_reads_as_absent(
+    tmp_path: Path, body: str
+) -> None:
+    """``find`` raising ``ConfigError`` is a finding about the file, not a crash (#2452).
+
+    The file parses, so ``read_document`` succeeds and the first guard is
+    passed. It is the shape lookup that refuses, and ``_entry_at`` must answer
+    ``None`` instead of letting the error out of a diagnosis run on a machine
+    that is already broken.
+    """
+    settings = tmp_path / ".mcp.json"
+    settings.write_text(body, encoding="utf-8")
+
+    with pytest.raises(configfmt.ConfigError):
+        host_shape("claude-code").find(json.loads(body), "project", tmp_path, SERVER_NAME)
+
+    assert doctor._entry_at(settings, "claude-code", "project", tmp_path) is None
+
+
+def test_an_entry_in_a_well_formed_servers_container_is_returned(tmp_path: Path) -> None:
+    """The same lookup on a well-formed file returns the entry itself (#2452)."""
+    entry = {"command": "continuum-mcp", "args": []}
+    settings = tmp_path / ".mcp.json"
+    settings.write_text(json.dumps({"mcpServers": {SERVER_NAME: entry}}), encoding="utf-8")
+
+    assert doctor._entry_at(settings, "claude-code", "project", tmp_path) == entry
