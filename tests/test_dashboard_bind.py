@@ -22,7 +22,9 @@ def db(tmp_path: Path) -> str:
 
 
 def test_default_bind_is_loopback(db: str) -> None:
-    server = make_dashboard_server(SQLiteStorage(db))
+    # The claim is the default host, not the port: a machine already serving 8000
+    # must not turn this into a false red (#2480).
+    server = make_dashboard_server(SQLiteStorage(db), port=0)
     host, port = server.server_address[:2]
     assert host == "127.0.0.1"
     assert isinstance(port, int) and port > 0
@@ -30,7 +32,7 @@ def test_default_bind_is_loopback(db: str) -> None:
 
 
 def test_explicit_zero_conf_host_is_honoured(db: str) -> None:
-    server = make_dashboard_server(SQLiteStorage(db), host="0.0.0.0")
+    server = make_dashboard_server(SQLiteStorage(db), host="0.0.0.0", port=0)
     assert server.server_address[0] in ("0.0.0.0", "")
     server.server_close()
 
