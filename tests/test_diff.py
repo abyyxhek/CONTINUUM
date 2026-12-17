@@ -271,3 +271,22 @@ def test_blocker_descriptions_treat_missing_and_none_groups_as_empty() -> None:
         )
         == ()
     )
+
+
+def test_rewind_preview_storage_view_get_run(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from continuum.checkpoint.diff import _RewindPreviewStorageView
+    from continuum.models import Run
+    from continuum.storage import SQLiteStorage
+    from continuum.storage.base import RunNotFound
+
+    db = str(tmp_path / "diff_view.db")
+    with SQLiteStorage(db) as store:
+        store.create_run_started(Run(run_id="run_diff_1", goal="Diff goal"))
+        target_cp = SimpleNamespace(state=SimpleNamespace(source_sequence=1))
+        view = _RewindPreviewStorageView(store, "run_diff_1", target_cp)  # type: ignore[arg-type]
+
+        assert view.get_run("run_diff_1").goal == "Diff goal"
+        with pytest.raises(RunNotFound):
+            view.get_run("other_run")
