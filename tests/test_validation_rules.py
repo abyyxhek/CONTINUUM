@@ -45,6 +45,7 @@ from continuum.plugins import (
     RevokedApprovalRule,
     ValidationRule,
     check_validation_rule,
+    conformance_states,
 )
 from continuum.recovery import RecoveryDecision, RecoveryEngine, verify_contract
 from continuum.recovery.rules import (
@@ -728,6 +729,27 @@ class _RaisingRule:
 
 
 # --- conformance ----------------------------------------------------------- #
+
+
+def test_conformance_states_include_an_empty_run_and_a_mix_of_approvals() -> None:
+    empty, rich = conformance_states()
+
+    assert empty.run_id == "conformance_empty"
+    assert empty.decisions == []
+    assert empty.findings == []
+    assert empty.plan == []
+    assert empty.approvals == []
+
+    assert rich.run_id == "conformance_rich"
+    assert [decision.decision_id for decision in rich.decisions] == [
+        "decision_authorised",
+        "decision_free",
+    ]
+    assert [step.step_id for step in rich.plan] == ["step_authorised"]
+    assert [(approval.subject, approval.status) for approval in rich.approvals] == [
+        ("decision_authorised", ApprovalStatus.REVOKED),
+        ("step_authorised", ApprovalStatus.GRANTED),
+    ]
 
 
 def test_the_builtin_rule_conforms() -> None:
