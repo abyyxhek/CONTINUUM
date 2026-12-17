@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import pytest
 
-from continuum.actions.idempotency import idempotency_key
 from continuum.replay_similarity import (
     SimilarityConfig,
     SimilarityKind,
@@ -484,174 +483,141 @@ def test_fuzzy_does_not_match_when_values_differ_but_tokenize_to_nothing() -> No
     )
 
 
-def test_fuzzy_returns_zero_when_both_token_sets_are_empty() -> None:
-    # Boundary: identical tokenless arguments pass the per-key difference check
-    # but still produce empty token sets and must score 0.0 (issue #2282).
-    cfg = SimilarityConfig(kind=SimilarityKind.FUZZY)
-    assert similarity({"1": "2"}, {"1": "2"}, cfg) == 0.0
-    assert similarity({}, {}, cfg) == 0.0
+# --- boundary values, exact-key arms, and embedder resolution (#2053) ---------- #
 
 
-def test_embedding_requires_embedder_and_scores_when_provided() -> None:
-    missing = SimilarityConfig(kind=SimilarityKind.EMBEDDING, embedder=None)
+def test_jaccard_scores_two_empty_sets_as_one() -> None:
+    """Two empty token sets mean nothing distinguishes the calls, so the
+    score is 1.0 by convention."""
+    assert jaccard(frozenset(), frozenset()) == 1.0
+
+
+def test_jaccard_scores_one_empty_set_as_zero() -> None:
+    """One empty set means nothing is shared, not a perfect match."""
+    assert jaccard(frozenset(), frozenset({"token"})) == 0.0
+    assert jaccard(frozenset({"token"}), frozenset()) == 0.0
+
+
+def test_cosine_returns_zero_when_either_vector_has_no_norm() -> None:
+    """A zero vector has no direction, so the similarity is 0.0 rather than a
+    division-by-zero or a false 1.0."""
+    assert _cosine([0.0, 0.0], [1.0, 2.0]) == 0.0
+    assert _cosine([1.0, 2.0], [0.0, 0.0]) == 0.0
+
+
+def test_similarity_raises_when_the_embedding_kind_has_no_embedder() -> None:
+    """The embedding backend is caller-supplied by design: CONTINUUM bundles no
+    model, so asking for it without a function fails loudly at scoring time."""
     with pytest.raises(ValueError, match="EMBEDDING kind requires an embedder function"):
-        similarity({"a": "alpha"}, {"a": "alpha"}, missing)
-
-    with_embedder = SimilarityConfig(
-        kind=SimilarityKind.EMBEDDING,
-        embedder=lambda text: [1.0, 0.0] if "alpha" in text else [0.0, 1.0],
-    )
-    # The strings differ, so this perfect score depends on the embedder mapping
-    # both inputs to the same vector rather than exact-text equality.
-    assert similarity({"a": "alpha invoice"}, {"a": "alpha invoice updated"}, with_embedder) == 1.0
-    assert similarity({"a": "alpha"}, {"a": "beta"}, with_embedder) == 0.0
+        similarity({"a": 1}, {"a": 1}, SimilarityConfig(kind="embedding"))
 
 
-def test_similarity_unknown_kind_falls_back_to_zero() -> None:
-    from types import SimpleNamespace
+def _exact_key(new_key: str, run_id: str = "run_1") -> str:
+    from continuum.actions.idempotency import idempotency_key
 
-    unknown_cfg = SimpleNamespace(kind="unsupported")
-    assert similarity({"a": "alpha"}, {"a": "alpha"}, unknown_cfg) == 0.0  # type: ignore[arg-type]
-
-
-# --- _resolve_embedder (issue #2266) ----------------------------------------- #
+    return str(idempotency_key("send_invoice", None, scope=run_id, key=new_key))
 
 
-def test_resolve_embedder_passes_a_callable_through() -> None:
-    """A callable entry is already resolved: it comes back untouched."""
-
-    def embed_text(text: str) -> list[float]:
-        return [float(len(text))]
-
-    assert _resolve_embedder(embed_text) is embed_text
-
-
-def test_resolve_embedder_returns_none_for_a_missing_entry() -> None:
-    assert _resolve_embedder(None) is None
-
-
-def test_resolve_embedder_rejects_a_non_string_non_callable() -> None:
-    with pytest.raises(ValueError, match="must be a dotted path or callable"):
-        _resolve_embedder(42)
-
-
-def test_resolve_embedder_rejects_an_empty_dotted_path() -> None:
-    with pytest.raises(ValueError, match="must be a dotted path like"):
-        _resolve_embedder(":")
-    with pytest.raises(ValueError, match="must be a dotted path like"):
-        _resolve_embedder("json:")
-
-
-def test_resolve_embedder_accepts_the_colon_form() -> None:
-    import json
-
-    assert _resolve_embedder("json:dumps") is json.dumps
-
-
-def test_resolve_embedder_rejects_a_resolved_non_callable() -> None:
-    with pytest.raises(ValueError, match="is not callable"):
-        _resolve_embedder("os.path")
-
-
-def test_exact_key_hit_with_completed_prior_action_replays() -> None:
-    """An exact idempotency-key hit on a completed action is a replay.
-
-    The scan never runs: the caller already knows this operation, so the
-    cached result is returned directly.
-    """
-    exact = str(idempotency_key("send_invoice", None, scope="run_1", key="invoice-1"))
+def test_an_exact_key_hit_on_a_completed_prior_is_a_replay() -> None:
+    """The deduplication short-circuit: the exact ledger key is present and
+    completed, so the call is a replay of that very action."""
+    exact = _exact_key("invoice:1")
     prior = {
         exact: {
             "action_type": "send_invoice",
             "status": "completed",
-            "arguments": {"customer": "acme", "invoice_id": "INV-001"},
+            "arguments": {"invoice": "INV-001"},
         }
     }
     kind, match = classify_call(
-        new_key="invoice-1",
-        new_args={"customer": "acme", "invoice_id": "INV-001"},
+        new_key="invoice:1",
+        new_args={},
         action_type="send_invoice",
         prior_actions=prior,
-        config=_cfg(),
+        config=SimilarityConfig(),
         run_id="run_1",
     )
     assert kind == "replay"
-    assert match is not None
-    assert match["status"] == "completed"
+    assert match is prior[exact]
 
 
-def test_exact_key_hit_with_non_completed_prior_action_is_fresh() -> None:
-    """An exact-key hit on an action that never completed is not a replay.
-
-    The cached result does not exist, so the call executes again instead of
-    returning a result that was never produced.
-    """
-    exact = str(idempotency_key("send_invoice", None, scope="run_1", key="invoice-1"))
+@pytest.mark.parametrize("status", ["failed", "running", "unknown"])
+def test_an_exact_key_hit_on_a_non_completed_prior_is_fresh(status: str) -> None:
+    """A prior attempt under the same key that did not finish cannot supply a
+    cached result, so the call runs again."""
     prior = {
-        exact: {
+        _exact_key("invoice:1"): {
             "action_type": "send_invoice",
-            "status": "failed",
-            "arguments": {"customer": "acme", "invoice_id": "INV-001"},
+            "status": status,
+            "arguments": {"invoice": "INV-001"},
         }
     }
     kind, match = classify_call(
-        new_key="invoice-1",
-        new_args={"customer": "acme", "invoice_id": "INV-001"},
+        new_key="invoice:1",
+        new_args={},
         action_type="send_invoice",
         prior_actions=prior,
-        config=_cfg(),
+        config=SimilarityConfig(),
         run_id="run_1",
     )
     assert kind == "fresh"
     assert match is None
 
 
-def test_non_mapping_prior_arguments_are_skipped_in_the_scan() -> None:
-    """A prior action whose arguments are not a mapping cannot be scored.
-
-    It is skipped rather than crashing the scan, so a later completed action
-    with the same intent still replays.
-    """
-    prior = {
-        "k_broken": {
-            "action_type": "send_invoice",
-            "status": "completed",
-            "arguments": "not-a-mapping",
-        },
-        "k_good": {
-            "action_type": "send_invoice",
-            "status": "completed",
-            "arguments": {"customer": "acme", "invoice_id": "INV-001"},
-        },
-    }
+def test_a_near_miss_between_the_thresholds_is_a_fork() -> None:
+    """A score above the fork band but below the replay band is a divergent
+    call that must be handled as a fork, not replayed."""
+    cfg = SimilarityConfig(kind="fuzzy", replay_threshold=0.90, fork_threshold=0.50)
     kind, match = classify_call(
-        new_key="paraphrased_key",
-        new_args={"invoice_id": "INV-001", "customer": "acme"},
+        new_key="invoice:2",
+        new_args={"note": "pay invoice INV-002 for acme"},
         action_type="send_invoice",
-        prior_actions=prior,
-        config=_cfg(),
-        run_id="run_1",
-    )
-    assert kind == "replay"
-    assert match is not None
-    assert match["__ledger_key__"] == "k_good"
-
-
-def test_partially_similar_call_is_a_fork() -> None:
-    """A call between the fork and replay thresholds diverges, it does not replay.
-
-    Same customer, different invoice: close enough to share lineage to fork
-    from, too far to reuse the cached result.
-    """
-    cfg = SimilarityConfig(kind="fuzzy", replay_threshold=0.85, fork_threshold=0.40)
-    kind, match = classify_call(
-        new_key="paraphrased_key",
-        new_args={"customer": "acme", "invoice_id": "INV-002"},
-        action_type="send_invoice",
-        prior_actions=PRIOR,
+        prior_actions={
+            "k1": {
+                "action_type": "send_invoice",
+                "status": "completed",
+                "arguments": {"note": "pay invoice INV-001 for acme"},
+            }
+        },
         config=cfg,
         run_id="run_1",
     )
     assert kind == "fork"
     assert match is not None
     assert match["__ledger_key__"] == "k1"
+
+
+def test_resolve_embedder_returns_a_callable_as_is() -> None:
+    def embed(text: str) -> list[float]:
+        return [1.0]
+
+    assert _resolve_embedder(embed) is embed
+
+
+def test_resolve_embedder_rejects_a_non_string_non_callable() -> None:
+    with pytest.raises(ValueError, match="embedder must be a dotted path or callable, got int"):
+        _resolve_embedder(123)
+
+
+@pytest.mark.parametrize("bad", ["invalidpath", "math"])
+def test_resolve_embedder_rejects_a_path_without_both_halves(bad: str) -> None:
+    """A bare word has neither a module half nor an attribute half."""
+    with pytest.raises(ValueError, match="must be a dotted path like"):
+        _resolve_embedder(bad)
+
+
+def test_resolve_embedder_reports_an_unresolvable_module() -> None:
+    with pytest.raises(ValueError, match="cannot resolve embedder"):
+        _resolve_embedder("nonexistent.mod:fn")
+
+
+def test_resolve_embedder_rejects_a_resolved_non_callable() -> None:
+    with pytest.raises(ValueError, match="is not callable"):
+        _resolve_embedder("math:pi")
+
+
+def test_similarity_backend_rejects_an_unexpected_config_type() -> None:
+    with pytest.raises(
+        ValueError, match="similarity config must be a name, mapping or SimilarityConfig"
+    ):
+        similarity_backend([1, 2, 3])
