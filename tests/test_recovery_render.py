@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from continuum.actions import ActionLedger
+from continuum.analysis import trajectory_report
 from continuum.analysis.trajectory_report import analyze_trajectory
 from continuum.cli import main
 from continuum.dashboard.app import render_run_detail_html
@@ -189,3 +190,30 @@ def test_tui_and_dashboard_import_render_module() -> None:
     ).read_text(encoding="utf-8")
     assert "continuum.recovery.render" in tui_src
     assert "continuum.recovery.render" in dash_src
+
+
+@pytest.mark.parametrize("style", ["cli", "tui", "web"])
+def test_render_trajectory_report_without_report(style: str) -> None:
+    assert render_trajectory_report(None, style=style) == ""
+
+
+@pytest.mark.parametrize("style", ["cli", "tui", "web"])
+def test_render_trajectory_report_without_rendered_lines(
+    style: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with SQLiteStorage(":memory:") as store:
+        store.create_run_started(Run(run_id="run_empty", goal="Nothing attempted"))
+        report = analyze_trajectory(store, "run_empty")
+
+    assert report.total_attempts == 0
+    rendered = render_trajectory_report(report, style=style)
+    assert "total claimed 0" in rendered
+    assert "stall_sites:" not in rendered
+    assert "top failures:" not in rendered
+
+    def empty_renderer(received: object) -> list[str]:
+        assert received is report
+        return []
+
+    monkeypatch.setattr(trajectory_report, "render_trajectory_report", empty_renderer)
+    assert render_trajectory_report(report, style=style) == ""
