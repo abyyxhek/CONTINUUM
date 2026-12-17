@@ -163,6 +163,51 @@ def test_cli_diff_checkpoint_json_and_legacy_version_diff(tmp_path: Path) -> Non
     assert "no checkpoint" in err_miss
 
 
+def test_rewind_preview_caps_the_read_window_at_the_target(tmp_path: Path) -> None:
+    """A preview shows no history the rewind would discard (issue #2481)."""
+    db = str(tmp_path / "cp_bound.db")
+    with SQLiteStorage(db) as store:
+        store.create_run_started(Run(run_id="run_bound", goal="ship feature"))
+        for tiny_id in ("t1", "t2", "t3"):
+            store.append_event(
+                "run_bound", EventType.WORK_ADDED, {"task_id": tiny_id, "description": tiny_id}
+            )
+        target = CheckpointManager(store).checkpoint("run_bound", reason="three events")
+        for tiny_id in ("t4", "t5"):
+            store.append_event(
+                "run_bound", EventType.WORK_ADDED, {"task_id": tiny_id, "description": tiny_id}
+            )
+        inner_events = list(store.read_events("run_bound"))
+        inner_total = len(inner_events)
+        view = _RewindPreviewStorageView(store, "run_bound", target)
+
+        # No upto: clamped to the target's sequence.
+        assert view._bound_upto(None) == target.state.source_sequence
+        # Above the target: clamped down to it, not passed through.
+        assert view._bound_upto(99) == target.state.source_sequence
+        # Below the target: honoured as passed.
+        assert view._bound_upto(1) == 1
+        # The three windows differ: the first two stop at the target, the last
+        # at the sequence asked for.
+        bound = target.state.source_sequence
+        assert list(view.read_events("run_bound")) == inner_events[:bound]
+        assert list(view.read_events("run_bound", upto=99)) == inner_events[:bound]
+        assert list(view.read_events("run_bound", upto=1)) == inner_events[:1]
+        assert bound < inner_total
+        # The inner store still reads the whole run, checkpoint events included.
+        assert len(store.read_events("run_bound")) == inner_total
+
+        # Archived history obeys the same cap: after compaction the preview must
+        # still stop at the target, or an uncertain action from after the
+        # checkpoint would show up in it (#2481, checked on 771eb024).
+        store.compact_run("run_bound")
+        archived = list(store.read_archived_events("run_bound"))
+        assert archived[-1].sequence > bound
+        assert list(view.read_all_events("run_bound")) == archived[:bound]
+        assert list(view.read_all_events("run_bound", upto=99)) == archived[:bound]
+        assert list(view.read_all_events("run_bound", upto=1)) == archived[:1]
+
+
 def _state(sequence: int, completed: int) -> SemanticState:
     return SemanticState(
         run_id="run_1",
