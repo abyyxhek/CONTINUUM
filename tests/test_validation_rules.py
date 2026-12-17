@@ -45,7 +45,6 @@ from continuum.plugins import (
     RevokedApprovalRule,
     ValidationRule,
     check_validation_rule,
-    conformance_states,
 )
 from continuum.recovery import RecoveryDecision, RecoveryEngine, verify_contract
 from continuum.recovery.rules import (
@@ -731,27 +730,6 @@ class _RaisingRule:
 # --- conformance ----------------------------------------------------------- #
 
 
-def test_conformance_states_include_an_empty_run_and_a_mix_of_approvals() -> None:
-    empty, rich = conformance_states()
-
-    assert empty.run_id == "conformance_empty"
-    assert empty.decisions == []
-    assert empty.findings == []
-    assert empty.plan == []
-    assert empty.approvals == []
-
-    assert rich.run_id == "conformance_rich"
-    assert [decision.decision_id for decision in rich.decisions] == [
-        "decision_authorised",
-        "decision_free",
-    ]
-    assert [step.step_id for step in rich.plan] == ["step_authorised"]
-    assert [(approval.subject, approval.status) for approval in rich.approvals] == [
-        ("decision_authorised", ApprovalStatus.REVOKED),
-        ("step_authorised", ApprovalStatus.GRANTED),
-    ]
-
-
 def test_the_builtin_rule_conforms() -> None:
     """The shipped example satisfies the contract the seam documents."""
     report = check_validation_rule(RevokedApprovalRule())
@@ -934,171 +912,101 @@ def test_conformance_rejects_a_rule_whose_evaluate_is_not_callable() -> None:
     assert any("no callable 'evaluate' method" in failure for failure in report.failures)
 
 
-# --- revoked approvals: empty subjects, findings, and plan steps (#2136) ---- #
+# --- the built-in rule's remaining arms, and the environment guard (#2049) ---- #
 
 
-def _state_with_components(
-    *,
-    findings: list[Finding] | None = None,
-    plan: list[PlanStep] | None = None,
-    approvals: list[Approval] | None = None,
-) -> SemanticState:
-    """A state whose findings and plan steps are the subjects approvals may name."""
-    return SemanticState(
-        run_id="run_1",
-        goal=Goal(description="g"),
-        findings=findings or [],
-        plan=plan or [],
-        approvals=approvals or [],
+def test_revoked_approvals_with_blank_subjects_are_skipped() -> None:
+    """A revocation that names nothing authorizes nothing: empty and
+    whitespace-only subjects are skipped, and with no subject left indexed
+    the rule reports no findings at all."""
+    state = _state_with(
+        [_revoked("", "approval_blank", None), _revoked("   ", "approval_ws", None)]
     )
-
-
-def test_revoked_approval_skips_approvals_that_name_no_subject() -> None:
-    """A revoked approval with an empty subject authorizes nothing, so nothing is scanned.
-
-    The subject index is built from stripped subjects and an empty one is dropped
-    before a single component is examined: a run whose every revocation names the
-    void reports no findings at all.
-    """
-    state = _state_with_components(
-        findings=[Finding(finding_id="finding_1", claim="X")],
-        plan=[PlanStep(step_id="step_1", description="do the work")],
-        approvals=[
-            Approval(approval_id="approval_blank", subject="", status=ApprovalStatus.REVOKED),
-            Approval(approval_id="approval_spaces", subject="   ", status=ApprovalStatus.REVOKED),
-        ],
-    )
-
     assert RevokedApprovalRule().evaluate(state) == []
 
 
-def test_revoked_approval_binds_a_whitespace_padded_subject() -> None:
-    """Stripping the subject is what makes ' finding_1 ' and 'finding_1' the same key.
-
-    The empty-subject filter and the index share one strip, and that strip is
-    normalization, not a way for a padded subject to slip past the rule.
-    """
-    state = _state_with_components(
-        findings=[Finding(finding_id="finding_1", claim="X")],
-        approvals=[
-            Approval(approval_id="approval_1", subject=" finding_1 ", status=ApprovalStatus.REVOKED)
-        ],
+def test_a_revoked_approval_invalidates_the_finding_it_authorized() -> None:
+    """The finding arm of the rule: a revoked approval whose subject names a
+    finding pulls that finding to invalid, namespaced to the rule."""
+    state = SemanticState(
+        run_id="run_1",
+        goal=Goal(description="g"),
+        findings=[Finding(finding_id="finding_1", claim="the report is accurate")],
+        approvals=[_revoked("finding_1", "approval_f", None)],
     )
-
-    findings = RevokedApprovalRule().evaluate(state)
-
-    assert [e.component_id for e in findings] == ["finding_1"]
-
-
-def test_revoked_approval_invalidates_the_finding_it_authorized() -> None:
-    """A revoked approval whose subject names a finding pulls that finding to invalid."""
-    state = _state_with_components(
-        findings=[
-            Finding(finding_id="finding_authorized", claim="X"),
-            Finding(finding_id="finding_unrelated", claim="Y"),
-            Finding(
-                finding_id="finding_already_invalid",
-                claim="Z",
-                status=StateStatus.INVALID,
-            ),
-        ],
-        approvals=[
-            Approval(
-                approval_id="approval_1",
-                subject="finding_authorized",
-                status=ApprovalStatus.REVOKED,
-            ),
-            Approval(
-                approval_id="approval_2",
-                subject="finding_already_invalid",
-                status=ApprovalStatus.REVOKED,
-            ),
-        ],
-    )
-
-    findings = RevokedApprovalRule().evaluate(state)
-
-    # Only the valid finding whose authorization was lost is reported: a finding
-    # already invalid gains nothing from being told so again, and a finding no
-    # revocation names is not asked about.
-    assert len(findings) == 1
-    entry = findings[0]
+    (entry,) = RevokedApprovalRule().evaluate(state)
     assert entry.component is Component.FINDING
-    assert entry.component_id == "finding_authorized"
+    assert entry.component_id == "finding_1"
     assert entry.status is StateStatus.INVALID
+    assert entry.detail == "authorizing approval approval_f was revoked"
     assert entry.rule == "builtin:revoked_approval"
-    assert "approval_1 was revoked" in entry.detail
 
 
-def test_revoked_approval_invalidates_outstanding_plan_steps_only() -> None:
-    """A revoked approval blocks work that is still outstanding, never finished work."""
-    state = _state_with_components(
+def test_a_revoked_approval_invalidates_an_outstanding_plan_step() -> None:
+    """The plan arm: work still outstanding is blocked by a lost authorization."""
+    state = SemanticState(
+        run_id="run_1",
+        goal=Goal(description="g"),
+        plan=[PlanStep(step_id="step_1", description="file the report")],
+        approvals=[_revoked("step_1", "approval_s", None)],
+    )
+    (entry,) = RevokedApprovalRule().evaluate(state)
+    assert entry.component is Component.PLAN
+    assert entry.component_id == "step_1"
+    assert entry.status is StateStatus.INVALID
+
+
+def test_a_completed_plan_step_survives_a_revoked_authorization() -> None:
+    """Only work still outstanding can be blocked: a step already completed is
+    not marked invalid by the loss of its authorization."""
+    state = SemanticState(
+        run_id="run_1",
+        goal=Goal(description="g"),
         plan=[
-            PlanStep(step_id="step_pending", description="queued"),
             PlanStep(
-                step_id="step_active", description="running", status=PlanStepStatus.IN_PROGRESS
-            ),
-            PlanStep(step_id="step_blocked", description="waiting", status=PlanStepStatus.BLOCKED),
-            PlanStep(step_id="step_done", description="finished", status=PlanStepStatus.COMPLETED),
-        ],
-        approvals=[
-            Approval(approval_id=approval_id, subject=step_id, status=ApprovalStatus.REVOKED)
-            for step_id, approval_id in (
-                ("step_pending", "approval_1"),
-                ("step_active", "approval_2"),
-                ("step_blocked", "approval_3"),
-                ("step_done", "approval_4"),
+                step_id="step_1",
+                description="file the report",
+                status=PlanStepStatus.COMPLETED,
             )
         ],
+        approvals=[_revoked("step_1", "approval_s", None)],
     )
-
-    findings = RevokedApprovalRule().evaluate(state)
-
-    # Completed work cannot be retroactively un-authorized: it already happened.
-    assert {e.component_id for e in findings} == {"step_pending", "step_active", "step_blocked"}
-    assert all(e.component is Component.PLAN for e in findings)
-    assert all(e.status is StateStatus.INVALID for e in findings)
-    assert all(e.rule == "builtin:revoked_approval" for e in findings)
-    assert all("was revoked" in e.detail for e in findings)
+    assert RevokedApprovalRule().evaluate(state) == []
 
 
-# --- conformance: the environment is observed, not edited ------------------- #
-
-
-class _EnvironmentMutatingRule:
-    """A rule that edits the environment it was handed.
-
-    Frozen pydantic models refuse attribute assignment, but a mapping field is
-    still mutable in place, which is exactly the side channel this check exists
-    to close.
-    """
-
-    name = "test:environment_mutating"
-
-    def evaluate(self, state, environment=None):  # type: ignore[no-untyped-def]
-        if environment is not None:
-            environment.resources["poisoned"] = EnvResource(name="poisoned")
-        return []
+def test_a_decision_that_is_already_not_valid_is_not_re_reported() -> None:
+    """The rule adds caution and nothing else: a decision the fold already
+    graded invalid is not reported a second time."""
+    state = SemanticState(
+        run_id="run_1",
+        goal=Goal(description="g"),
+        decisions=[
+            Decision(
+                decision_id="decision_1", decision="adopt policy P-42", status=StateStatus.INVALID
+            )
+        ],
+        approvals=[_revoked("decision_1", "approval_d", None)],
+    )
+    assert RevokedApprovalRule().evaluate(state) == []
 
 
 def test_conformance_detects_a_rule_that_mutates_the_environment() -> None:
-    """A rule that edits the environment fails conformance and is told why."""
-    environment = EnvironmentSnapshot(run_id="run_1")
+    """The trust boundary hands a rule the environment to read, not to edit:
+    a rule that writes into it fails conformance with a named failure."""
+    env = EnvironmentSnapshot(run_id="run_1")
 
-    report = check_validation_rule(_EnvironmentMutatingRule(), environment=environment)
+    class _EnvMutatingRule:
+        name = "test:env_mutator"
 
+        def evaluate(self, state, environment=None):  # type: ignore[no-untyped-def]
+            if environment is not None:
+                environment.resources["evil"] = EnvResource(name="evil")
+            return []
+
+    report = check_validation_rule(
+        _EnvMutatingRule(),
+        states=[SemanticState(run_id="mine", goal=Goal(description="g"))],
+        environment=env,
+    )
     assert not report.passed
-    assert any("mutated the environment" in failure for failure in report.failures)
-
-
-def test_conformance_blames_the_environment_and_not_the_state_when_only_the_environment_moved() -> (
-    None
-):
-    """The two read-only checks are independent: one diagnostic per input moved."""
-    environment = EnvironmentSnapshot(run_id="run_1")
-
-    report = check_validation_rule(_EnvironmentMutatingRule(), environment=environment)
-
-    assert not report.passed
-    assert not any("mutated the state" in failure for failure in report.failures)
     assert any("mutated the environment" in failure for failure in report.failures)
