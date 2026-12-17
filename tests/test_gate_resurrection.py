@@ -7,7 +7,12 @@ import pytest
 from continuum.actions.authority import record_authority_consumed
 from continuum.actions.ledger import ActionLedger, LedgerError, fold_action_events
 from continuum.events import EventType
-from continuum.gate import collect_consumed_authorities, decide, is_authority_consumed
+from continuum.gate import (
+    collect_consumed_authorities,
+    consumed_authority_reason,
+    decide,
+    is_authority_consumed,
+)
 from continuum.models import Run
 from continuum.storage import SQLiteStorage
 
@@ -350,3 +355,44 @@ def test_the_argument_walk_is_bounded() -> None:
     assert sorted(
         collect_argument_values({"a": 1, "b": None, "c": {"d": ["x", 2, {"e": "y"}]}})
     ) == ["x", "y"]
+
+
+def test_consumed_authority_mapping_matches_stored_event_denial() -> None:
+    with _storage_with_run() as storage:
+        event = record_authority_consumed(storage, "run_1", "auth-123", via_action_id="act-1")
+        mapping = {"sequence": event.sequence, "payload": event.payload}
+        expected = (
+            f"Authority 'auth-123' consumed at seq {event.sequence} by run 'run_1'. "
+            "Obtain a fresh authority."
+        )
+        assert consumed_authority_reason("auth-123", event) == expected
+        assert consumed_authority_reason("auth-123", mapping) == expected
+
+        decision = decide(
+            {"my_tool": {"key_template": "{id}"}},
+            "my_tool",
+            {"id": "fresh-key", "reference": ["auth-123"]},
+            run_id="run_1",
+            actions_by_key={},
+            consumed_authorities={"auth-123": mapping},
+        )
+        assert decision.allow is False
+        assert decision.reason == expected
+
+
+@pytest.mark.parametrize(
+    ("event", "sequence", "consumer"),
+    [
+        ({}, "?", "?"),
+        ({"sequence": 7, "payload": None}, "7", "?"),
+        ({"sequence": 8, "payload": "invalid"}, "8", "?"),
+        ({"payload": {"consumer_run_id": "run_2"}}, "?", "run_2"),
+    ],
+)
+def test_consumed_authority_mapping_handles_incomplete_metadata(
+    event: dict, sequence: str, consumer: str
+) -> None:
+    assert consumed_authority_reason("spent", event) == (
+        f"Authority 'spent' consumed at seq {sequence} by run {consumer!r}. "
+        "Obtain a fresh authority."
+    )
