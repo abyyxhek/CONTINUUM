@@ -27,6 +27,7 @@ from continuum.mcp.observation import (
     MAX_OBSERVED_CLIENTS,
     MAX_OBSERVED_NAME_LENGTH,
     SCHEMA_VERSION,
+    _sequence_of,
     declared_client_name,
     observation_path,
     read_observed_clients,
@@ -463,3 +464,84 @@ def test_a_corrupt_count_does_not_break_the_next_write(tmp_path: Path) -> None:
     record_observed_client(str(db), "claude-code")
 
     assert read_observed_clients(str(db))["claude-code"]["count"] == 1
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        pytest.param("", id="empty"),
+        pytest.param("   ", id="whitespace"),
+        pytest.param("x" * (MAX_OBSERVED_NAME_LENGTH + 1), id="too-long"),
+        pytest.param(123, id="non-string"),
+    ],
+)
+def test_record_observed_client_ignores_unusable_names_directly(
+    tmp_path: Path, bad_name: Any
+) -> None:
+    """Direct calls with unusable names return early without touching the filesystem."""
+    db = tmp_path / "continuum.db"
+
+    record_observed_client(str(db), bad_name)
+
+    assert not observation_path(str(db)).exists()
+    assert not observation_path(str(db)).parent.exists()
+    assert read_observed_clients(str(db)) == {}
+
+
+def test_failed_atomic_replace_leaves_previous_file_and_no_temp_debris(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When os.replace fails mid-write, temp files are unlinked and prior history survives."""
+    db = tmp_path / "continuum.db"
+    record_observed_client(str(db), "claude-code")
+    path = observation_path(str(db))
+    prior_bytes = path.read_text(encoding="utf-8")
+    prior_clients = read_observed_clients(str(db))
+
+    def fail_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+
+    record_observed_client(str(db), "cursor")  # best effort: must not raise
+
+    assert read_observed_clients(str(db)) == prior_clients
+    assert path.read_text(encoding="utf-8") == prior_bytes
+    temp_files = [p for p in path.parent.iterdir() if p.name.startswith(".observed-")]
+    assert temp_files == [], "failed replace must clean up temporary files"
+
+
+def test_sequence_of_handles_non_dict_and_invalid_seq_entries() -> None:
+    """Non-mapping or non-integer sequence entries default to 0 for eviction ordering."""
+    assert _sequence_of("not-a-dict") == 0
+    assert _sequence_of(None) == 0
+    assert _sequence_of({"seq": "bad"}) == 0
+    assert _sequence_of({"seq": 7}) == 7
+
+
+def test_read_observed_clients_handles_absent_file_and_skips_corrupt_entry(
+    tmp_path: Path,
+) -> None:
+    """An absent file yields {} and one non-dict entry does not erase valid neighbors."""
+    missing_db = tmp_path / "absent" / "continuum.db"
+    assert read_observed_clients(str(missing_db)) == {}
+
+    db = tmp_path / "continuum.db"
+    path = observation_path(str(db))
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        json.dumps(
+            {
+                "schema": SCHEMA_VERSION,
+                "observed_clients": {
+                    "claude-code": {"count": 2, "last_seen": "2026-12-16T00:00:00+00:00", "seq": 1},
+                    "corrupt-entry": "not-a-dict",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    clients = read_observed_clients(str(db))
+    assert list(clients) == ["claude-code"]
+    assert clients["claude-code"]["count"] == 2
