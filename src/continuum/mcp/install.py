@@ -501,7 +501,7 @@ def _is_managed_argv(argv: list[str]) -> bool:
     a hand-registered absolute path (``docs/api/mcp.md`` remedy 2 bakes a
     relative db).
     """
-    if not argv:
+    if not isinstance(argv, list) or not argv:
         return False
     if not _bakes_absolute_db(argv):
         return False

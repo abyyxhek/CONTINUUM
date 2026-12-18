@@ -1150,3 +1150,54 @@ def test_vscode_install_lands_where_this_platforms_vs_code_reads_it(
         assert not (home / "Library").exists(), (
             "a non-macOS platform must not grow a macOS settings tree"
         )
+
+
+# --- _is_managed_argv edge shapes (#2456) ----------------------------------- #
+
+
+def test_an_empty_argv_is_not_a_managed_entry() -> None:
+    """Nothing to launch means nothing install wrote, so the empty case is False."""
+    assert mcp_install._is_managed_argv([]) is False
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        (),
+        ("continuum-mcp", "--db", "/tmp/state.db"),
+        {"continuum-mcp": "--db /tmp/state.db"},
+        "continuum-mcp --db /tmp/state.db",
+    ],
+    ids=["empty-tuple", "managed-tuple", "object", "string"],
+)
+def test_a_non_list_argv_is_not_a_managed_entry(argv: object) -> None:
+    """A settings file can hold any JSON value; only a list of args is ours."""
+    assert mcp_install._is_managed_argv(argv) is False  # type: ignore[arg-type]
+
+
+def test_a_console_script_under_another_spelling_is_still_managed(tmp_path: Path) -> None:
+    """The console script is recognised by its absolute path and stem, not its text.
+
+    A duplicate separator is the same path, so a settings file written by an
+    older install still reads back as ours and is replaced rather than left
+    beside the new entry.
+    """
+    db = str(tmp_path / "state.db")
+    doubled = f"{tmp_path}{os.sep}{os.sep}bin{os.sep}{mcp_install.SERVER_NAME}"
+    assert mcp_install._is_managed_argv([doubled, "--db", db]) is True
+
+
+def test_a_console_script_with_a_relative_db_is_not_managed(tmp_path: Path) -> None:
+    """A hand-registered absolute launcher with a cwd-relative db is not ours."""
+    launcher = f"{tmp_path}{os.sep}{mcp_install.SERVER_NAME}"
+    assert mcp_install._is_managed_argv([launcher, "--db", "state.db"]) is False
+
+
+def test_the_interpreter_fallback_is_managed_only_with_an_absolute_db(tmp_path: Path) -> None:
+    """The ``-u -m continuum.mcp`` shape is ours solely because of the baked db."""
+    python = f"{tmp_path}{os.sep}python"
+    db = str(tmp_path / "state.db")
+    assert mcp_install._is_managed_argv([python, "-u", "-m", "continuum.mcp", "--db", db]) is True
+    assert (
+        mcp_install._is_managed_argv([python, "-u", "-m", "continuum.mcp", "--db", "a.db"]) is False
+    )
