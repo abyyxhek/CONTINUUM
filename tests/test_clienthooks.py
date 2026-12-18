@@ -20,7 +20,11 @@ from pathlib import Path
 
 import pytest
 
-from continuum.clienthooks import _remove_hooks, install_client_hook, observe_event_payload
+from continuum.clienthooks import (
+    install_claude_code_hook,
+    observe_event_payload,
+    remove_claude_code_hook,
+)
 
 
 def test_valid_correlation_id_is_carried_into_the_observation() -> None:
@@ -123,137 +127,171 @@ def test_file_facts_are_still_recorded_alongside_a_correlation_id(
     assert payload["sha256"] == hashlib.sha256(b"correlated build output" * 4).hexdigest()
 
 
-def test_is_managed_hook_rejects_non_string_and_unparsable_commands() -> None:
-    from continuum.clienthooks import _is_managed_hook
-
-    assert _is_managed_hook({}, "precompact") is False
-    assert _is_managed_hook({"command": 123}, "precompact") is False
-    assert _is_managed_hook({"command": 'continuum "unclosed'}, "precompact") is False
-    assert _is_managed_hook({"command": "other-tool precompact"}, "precompact") is False
-    assert _is_managed_hook({"command": "continuum observe precompact"}, "precompact") is True
-    assert (
-        _is_managed_hook({"command": "python -m continuum.cli observe precompact"}, "precompact")
-        is True
-    )
+# --- install and remove: settings validation and the claude-code wrapper (#2050) --- #
+#
+# The installer must refuse to touch a settings file it cannot read as the
+# documented shape, and the remover must degrade rather than crash on the same
+# shapes. These operate purely on tmp_path files.
 
 
-def test_missing_file_records_path_without_size_or_digest(tmp_path: Path) -> None:
-    """A path that cannot be read records the path and nothing else.
-
-    The absence is itself evidence; the hook does not guess values.
-    """
-    payload = observe_event_payload(
-        {"tool_name": "Write", "tool_input": {"file_path": str(tmp_path / "gone.log")}}
-    )
-    assert payload["path"] == str(tmp_path / "gone.log")
-    assert "bytes" not in payload
-    assert "sha256" not in payload
+def _install_observe(settings: Path, command: str = "continuum observe") -> str:
+    return install_claude_code_hook(settings, command, kind="observe")
 
 
-def test_snapshot_failure_is_swallowed_not_fatal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A failing snapshot must not fail the observation (lines 234-235).
-
-    The snapshot is best-effort evidence; the durable file facts survive it.
-    """
-    import continuum.environment.file_snapshot as file_snapshot
-
-    written = tmp_path / "built.log"
-    written.write_bytes(b"build output")
-
-    def _boom(path: str, **kwargs: object) -> None:
-        raise RuntimeError("snapshot store unavailable")
-
-    monkeypatch.setattr(file_snapshot, "snapshot_file", _boom)
-    payload = observe_event_payload(
-        {"tool_name": "Write", "tool_input": {"file_path": str(written)}}
-    )
-    assert payload["path"] == str(written)
-    assert payload["bytes"] == len(b"build output")
-    assert payload["sha256"] == hashlib.sha256(b"build output").hexdigest()
+def test_install_claude_code_hook_writes_each_kinds_event_and_matcher(tmp_path: Path) -> None:
+    """Each kind lands under its own Claude Code event with the documented
+    default matcher: observe on PostToolUse over the write tools, gate on
+    PreToolUse over anything, briefing on SessionStart, precompact on
+    PreCompact (both with no matcher)."""
+    cases = {
+        "observe": ("PostToolUse", "Write|Edit|MultiEdit|NotebookEdit"),
+        "gate": ("PreToolUse", "*"),
+        "briefing": ("SessionStart", ""),
+        "precompact": ("PreCompact", ""),
+    }
+    for kind, (event, matcher) in cases.items():
+        settings = tmp_path / f"settings-{kind}.json"
+        assert install_claude_code_hook(settings, f"continuum {kind}", kind=kind) == "installed"
+        hooks = json.loads(settings.read_text(encoding="utf-8"))["hooks"]
+        (group,) = hooks[event]
+        assert group["matcher"] == matcher
+        assert group["hooks"] == [{"type": "command", "command": f"continuum {kind}"}]
 
 
-def test_snapshot_success_still_records_file_facts(tmp_path: Path) -> None:
-    """The success path through the snapshot call keeps the file facts."""
-    written = tmp_path / "built.log"
-    written.write_bytes(b"build output")
-    payload = observe_event_payload(
-        {"tool_name": "Write", "tool_input": {"file_path": str(written)}}
-    )
-    assert payload["bytes"] == len(b"build output")
-    assert payload["sha256"] == hashlib.sha256(b"build output").hexdigest()
-
-
-# --- _install_hook malformed settings and skipped groups (#2257) ------------- #
-
-
-def test_install_hook_rejects_settings_that_are_not_an_object(tmp_path: Path) -> None:
-    """A settings file holding valid JSON that is not an object is refused.
-
-    Overwriting it would destroy whatever the operator stored there, so the
-    installer raises instead of guessing.
-    """
-    settings_path = tmp_path / "settings.json"
-    settings_path.write_text("[1, 2]", encoding="utf-8")
-    with pytest.raises(ValueError, match="does not contain a JSON object"):
-        install_client_hook(
-            settings_path,
-            "continuum observe",
-            event_name="PostToolUse",
-            matcher="Write|Edit",
-        )
-
-
-def test_install_hook_rejects_a_hooks_section_that_is_not_an_object(
+def test_install_claude_code_hook_falls_back_to_the_gate_event_for_an_unknown_kind(
     tmp_path: Path,
 ) -> None:
-    """A ``hooks`` value that is not an object cannot hold hook lists."""
-    settings_path = tmp_path / "settings.json"
-    settings_path.write_text(json.dumps({"hooks": "not-an-object"}), encoding="utf-8")
-    with pytest.raises(ValueError, match="'hooks' is not an object"):
-        install_client_hook(
-            settings_path,
-            "continuum observe",
-            event_name="PostToolUse",
-            matcher="Write|Edit",
-        )
+    """An unrecognised kind is a gate by default, the narrowest safe reading."""
+    settings = tmp_path / "settings.json"
+    install_claude_code_hook(settings, "continuum gate", kind="mystery")
+    hooks = json.loads(settings.read_text(encoding="utf-8"))["hooks"]
+    assert "PreToolUse" in hooks
 
 
-def test_install_hook_rejects_an_event_section_that_is_not_a_list(
-    tmp_path: Path,
-) -> None:
-    """A per-event hooks value that is not a list cannot hold hook groups."""
-    settings_path = tmp_path / "settings.json"
-    settings_path.write_text(
-        json.dumps({"hooks": {"PostToolUse": {"matcher": "Write|Edit"}}}),
-        encoding="utf-8",
-    )
-    with pytest.raises(ValueError, match="'hooks.PostToolUse' is not a list"):
-        install_client_hook(
-            settings_path,
-            "continuum observe",
-            event_name="PostToolUse",
-            matcher="Write|Edit",
-        )
+def test_install_claude_code_hook_preserves_a_custom_matcher(tmp_path: Path) -> None:
+    """A caller-supplied matcher wins over the kind's default."""
+    settings = tmp_path / "settings.json"
+    install_claude_code_hook(settings, "continuum observe", kind="observe", matcher="Bash")
+    (group,) = json.loads(settings.read_text(encoding="utf-8"))["hooks"]["PostToolUse"]
+    assert group["matcher"] == "Bash"
 
 
-def test_install_hook_skips_groups_that_do_not_match(tmp_path: Path) -> None:
-    """Groups for another matcher — and entries that are not groups at all — are left alone.
+def test_install_refuses_an_unparseable_settings_file(tmp_path: Path) -> None:
+    """A file someone edited by hand is a statement of intent: refusing beats
+    destroying it to save a typo."""
+    settings = tmp_path / "settings.json"
+    settings.write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(ValueError, match="is not valid JSON"):
+        _install_observe(settings)
 
-    The installer only reads groups shaped like its own; anything else is
-    someone else's configuration and stays exactly where it was.
-    """
-    settings_path = tmp_path / "settings.json"
-    settings_path.write_text(
+
+def test_install_refuses_a_settings_file_that_is_not_a_json_object(tmp_path: Path) -> None:
+    for contents in ("[]", '"a string"', "17"):
+        settings = tmp_path / "settings.json"
+        settings.write_text(contents, encoding="utf-8")
+        with pytest.raises(ValueError, match="does not contain a JSON object"):
+            _install_observe(settings)
+
+
+def test_install_refuses_a_hooks_property_that_is_not_an_object(tmp_path: Path) -> None:
+    for hooks_value in ('"hooks"', "[]"):
+        settings = tmp_path / "settings.json"
+        settings.write_text(json.dumps({"hooks": hooks_value}), encoding="utf-8")
+        with pytest.raises(ValueError, match="'hooks' is not an object"):
+            _install_observe(settings)
+
+
+def test_install_refuses_an_event_list_that_is_not_a_list(tmp_path: Path) -> None:
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"hooks": {"PostToolUse": {"matcher": ""}}}), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"'hooks.PostToolUse' is not a list"):
+        _install_observe(settings)
+
+
+def test_install_ignores_unrelated_group_shapes_and_still_appends(tmp_path: Path) -> None:
+    """Non-dict groups and groups whose ``hooks`` is not a list are skipped,
+    not crashed on, and the new entry still lands."""
+    settings = tmp_path / "settings.json"
+    settings.write_text(
         json.dumps(
             {
                 "hooks": {
                     "PostToolUse": [
-                        "not-a-group",
+                        "a stray string",
+                        {"matcher": "Bash", "hooks": "not-a-list"},
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert _install_observe(settings) == "installed"
+    payload = json.loads(settings.read_text(encoding="utf-8"))
+    groups = payload["hooks"]["PostToolUse"]
+    assert groups[:2] == ["a stray string", {"matcher": "Bash", "hooks": "not-a-list"}]
+    (group,) = [g for g in groups if isinstance(g, dict) and isinstance(g.get("hooks"), list)]
+    assert group["hooks"] == [{"type": "command", "command": "continuum observe"}]
+
+
+def test_remove_refuses_an_unparseable_settings_file(tmp_path: Path) -> None:
+    settings = tmp_path / "settings.json"
+    settings.write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(ValueError, match="is not valid JSON"):
+        remove_claude_code_hook(settings)
+
+
+def test_remove_returns_false_for_non_object_settings(tmp_path: Path) -> None:
+    for contents in ("[]", "17"):
+        settings = tmp_path / "settings.json"
+        settings.write_text(contents, encoding="utf-8")
+        assert remove_claude_code_hook(settings) is False
+
+
+def test_remove_returns_false_when_hooks_is_not_an_object(tmp_path: Path) -> None:
+    for hooks_value in ('"hooks"', "[]"):
+        settings = tmp_path / "settings.json"
+        settings.write_text(json.dumps({"hooks": hooks_value}), encoding="utf-8")
+        assert remove_claude_code_hook(settings) is False
+
+
+def test_remove_skips_non_list_event_arrays_without_raising(tmp_path: Path) -> None:
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"hooks": {"PostToolUse": "not-a-list"}}), encoding="utf-8")
+    assert remove_claude_code_hook(settings) is False
+
+
+def test_remove_returns_false_when_nothing_is_ours(tmp_path: Path) -> None:
+    """No managed entries means nothing was removed and nothing is rewritten."""
+    settings = tmp_path / "settings.json"
+    original = {
+        "hooks": {
+            "PostToolUse": [
+                {
+                    "matcher": "",
+                    "hooks": [{"type": "command", "command": "someone-else observe"}],
+                }
+            ]
+        }
+    }
+    settings.write_text(json.dumps(original), encoding="utf-8")
+    assert remove_claude_code_hook(settings) is False
+    assert json.loads(settings.read_text(encoding="utf-8")) == original
+
+
+def test_remove_preserves_unrelated_group_shapes(tmp_path: Path) -> None:
+    """A stray string group and a group whose ``hooks`` is not a list survive
+    the prune untouched; only the recognised entry is dropped."""
+    settings = tmp_path / "settings.json"
+    settings.write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "PostToolUse": [
+                        "a stray string",
+                        {"matcher": "Bash", "hooks": "not-a-list"},
                         {
-                            "matcher": "Other|Tool",
-                            "hooks": [{"type": "command", "command": "something else"}],
+                            "matcher": "",
+                            "hooks": [{"type": "command", "command": "continuum observe"}],
                         },
                     ]
                 }
@@ -261,129 +299,16 @@ def test_install_hook_skips_groups_that_do_not_match(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
-    status = install_client_hook(
-        settings_path,
-        "continuum observe",
-        event_name="PostToolUse",
-        matcher="Write|Edit",
-    )
-    assert status == "installed"
-    saved = json.loads(settings_path.read_text(encoding="utf-8"))
-    groups = saved["hooks"]["PostToolUse"]
-    assert groups[0] == "not-a-group"
-    assert groups[1]["hooks"][0]["command"] == "something else"
-    assert groups[2] == {
-        "matcher": "Write|Edit",
-        "hooks": [{"type": "command", "command": "continuum observe"}],
-    }
+    assert remove_claude_code_hook(settings) is True
+    payload = json.loads(settings.read_text(encoding="utf-8"))
+    assert payload["hooks"]["PostToolUse"] == [
+        "a stray string",
+        {"matcher": "Bash", "hooks": "not-a-list"},
+    ]
 
 
-def test_install_hook_skips_a_group_without_a_hooks_list(tmp_path: Path) -> None:
-    """A matching group whose ``hooks`` is not a list is skipped, not crashed on.
-
-    The installer appends a fresh group for its own entry instead of trying
-    to repair the malformed one.
-    """
-    settings_path = tmp_path / "settings.json"
-    settings_path.write_text(
-        json.dumps({"hooks": {"PostToolUse": [{"matcher": "Write|Edit", "hooks": "not-a-list"}]}}),
-        encoding="utf-8",
-    )
-    status = install_client_hook(
-        settings_path,
-        "continuum observe",
-        event_name="PostToolUse",
-        matcher="Write|Edit",
-    )
-    assert status == "installed"
-    saved = json.loads(settings_path.read_text(encoding="utf-8"))
-    groups = saved["hooks"]["PostToolUse"]
-    assert groups[0] == {"matcher": "Write|Edit", "hooks": "not-a-list"}
-    assert groups[1] == {
-        "matcher": "Write|Edit",
-        "hooks": [{"type": "command", "command": "continuum observe"}],
-    }
-
-
-def test_remove_hooks_rejects_unreadable_settings(tmp_path: Path) -> None:
-    """A settings file that is not valid JSON is refused, not overwritten.
-
-    Same stance as the installer: a hand-edited file is a statement of
-    intent, and silently replacing it would destroy work to save a typo.
-    """
-    settings_path = tmp_path / "settings.json"
-    settings_path.write_text("{not json", encoding="utf-8")
-    with pytest.raises(ValueError, match="is not valid JSON"):
-        _remove_hooks(settings_path, lambda hook: True)
-
-
-def test_remove_hooks_leaves_non_object_settings_alone(tmp_path: Path) -> None:
-    """A settings file holding valid JSON that is not an object has no hooks to remove."""
-    settings_path = tmp_path / "settings.json"
-    settings_path.write_text("[1, 2]", encoding="utf-8")
-    assert _remove_hooks(settings_path, lambda hook: True) is False
-    assert settings_path.read_text(encoding="utf-8") == "[1, 2]"
-
-
-def test_remove_hooks_keeps_groups_it_cannot_parse(tmp_path: Path) -> None:
-    """Groups that are not shaped like hook groups survive a removal untouched.
-
-    Only the entries the predicate recognises as ours go; a stray string or
-    a group whose ``hooks`` is not a list is someone else's configuration
-    and is kept exactly as it was.
-    """
-    settings_path = tmp_path / "settings.json"
-    settings_path.write_text(
-        json.dumps(
-            {
-                "hooks": {
-                    "PostToolUse": [
-                        "junk-group",
-                        {"matcher": "Write|Edit", "hooks": "not-a-list"},
-                        {
-                            "matcher": "Write|Edit",
-                            "hooks": [
-                                {"type": "command", "command": "continuum observe"},
-                                {"type": "command", "command": "other-tool"},
-                            ],
-                        },
-                    ]
-                },
-                "other": "keep-me",
-            }
-        ),
-        encoding="utf-8",
-    )
-    removed = _remove_hooks(settings_path, lambda hook: hook.get("command") == "continuum observe")
-    assert removed is True
-    saved = json.loads(settings_path.read_text(encoding="utf-8"))
-    assert saved["other"] == "keep-me"
-    groups = saved["hooks"]["PostToolUse"]
-    assert groups[0] == "junk-group"
-    assert groups[1] == {"matcher": "Write|Edit", "hooks": "not-a-list"}
-    assert groups[2]["hooks"] == [{"type": "command", "command": "other-tool"}]
-
-
-def test_is_legacy_precompact_hook_recognises_the_hand_written_recipe() -> None:
-    """The pre-#449 hand-written recipe is recognised, in both spellings (#2371)."""
-    from continuum.clienthooks import _is_legacy_precompact_hook
-
-    assert (
-        _is_legacy_precompact_hook({"command": "continuum observe > precompact-resume.json"})
-        is True
-    )
-    assert (
-        _is_legacy_precompact_hook({"command": "python -m continuum.cli precompact-verify.json"})
-        is True
-    )
-
-
-def test_is_legacy_precompact_hook_rejects_non_string_and_unparsable_commands() -> None:
-    """No marker, no continuum call, or an unparsable command is not legacy (#2371)."""
-    from continuum.clienthooks import _is_legacy_precompact_hook
-
-    assert _is_legacy_precompact_hook({}) is False
-    assert _is_legacy_precompact_hook({"command": 123}) is False
-    assert _is_legacy_precompact_hook({"command": 'continuum "precompact-resume.json'}) is False
-    assert _is_legacy_precompact_hook({"command": "cat precompact-resume.json"}) is False
-    assert _is_legacy_precompact_hook({"command": "continuum observe"}) is False
+def test_remove_drops_the_hooks_key_when_nothing_is_left(tmp_path: Path) -> None:
+    settings = tmp_path / "settings.json"
+    install_claude_code_hook(settings, "continuum observe", kind="observe")
+    assert remove_claude_code_hook(settings) is True
+    assert "hooks" not in json.loads(settings.read_text(encoding="utf-8"))

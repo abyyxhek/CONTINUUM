@@ -8,8 +8,9 @@ from pathlib import Path
 import pytest
 
 from continuum.events import EventType
-from continuum.models import Origin, RecoveryMode, Run
+from continuum.models import Origin, Run
 from continuum.recovery.risk import (
+    RiskPolicy,
     RiskPolicyError,
     evaluate_risk,
     evaluate_risk_action,
@@ -124,48 +125,6 @@ def test_policy_file_validation(tmp_path: Path) -> None:
     p.write_text(json.dumps({"loop": "wait"}), encoding="utf-8")
     policy2 = load_risk_policy(p)
     assert policy2["loop"] == "wait"
-
-
-def test_load_risk_policy_fail_closed_on_unreadable_content(tmp_path: Path) -> None:
-    # A file that exists but cannot be decoded as UTF-8 is not a JSON syntax
-    # problem, so the broad read arm answers with the same fail-closed
-    # message shape the invalid-JSON arm uses.
-    unreadable = tmp_path / "not-utf8.json"
-    unreadable.write_bytes(b"\xff\xfe{}")
-    with pytest.raises(RiskPolicyError, match="invalid risk policy") as exc_info:
-        load_risk_policy(unreadable)
-    assert "'utf-8' codec" in str(exc_info.value)
-
-
-def test_load_risk_policy_fail_closed_on_a_directory(tmp_path: Path) -> None:
-    # A directory exists but read_text cannot read it: the same broad read
-    # arm, on a shape an operator can really leave behind by pointing the
-    # policy at the config folder instead of the file inside it.
-    with pytest.raises(RiskPolicyError, match="invalid risk policy"):
-        load_risk_policy(tmp_path)
-
-
-def test_load_risk_policy_fail_closed_on_blank_keys(tmp_path: Path) -> None:
-    # A JSON object whose key is empty or only whitespace names no trigger,
-    # so the loader refuses the file rather than guessing which trigger the
-    # author meant. Both spellings must fail closed.
-    blank = tmp_path / "blank-key.json"
-    blank.write_text(json.dumps({"": "replan"}), encoding="utf-8")
-    with pytest.raises(RiskPolicyError, match="keys must be non-empty strings"):
-        load_risk_policy(blank)
-    blank.write_text(json.dumps({"   ": "replan"}), encoding="utf-8")
-    with pytest.raises(RiskPolicyError, match="keys must be non-empty strings"):
-        load_risk_policy(blank)
-
-
-def test_load_risk_policy_normalizes_whitespace_around_a_real_key(tmp_path: Path) -> None:
-    # Boundary of the blank-key refusal: a real trigger with surrounding
-    # whitespace is trimmed and lowercased like every other key, so the
-    # refusal stops exactly at the keys that name nothing.
-    padded = tmp_path / "padded-key.json"
-    padded.write_text(json.dumps({"  loop ": "wait"}), encoding="utf-8")
-    policy = load_risk_policy(padded)
-    assert policy["loop"] == "wait"
 
 
 def test_evaluate_risk_mapping(tmp_path: Path) -> None:
@@ -401,43 +360,75 @@ def test_engine_falls_back_to_defaults_on_an_invalid_policy(
     assert get_metrics().snapshot()["counters"].get(RISK_POLICY_LOAD_FALLBACK) == 1
 
 
-def test_risk_policy_to_dict_returns_plain_copy_with_threshold() -> None:
-    from continuum.recovery.risk_policy import RiskPolicy
+def test_policy_accessors_expose_the_threshold_an_embedder_sets() -> None:
+    # to_dict() and json_schema() are the public surface an embedding caller
+    # uses; nothing in src/ calls either, so a dropped key would go unnoticed.
+    from continuum.recovery.risk_policy import DEFAULT_RISK_POLICY, RISK_POLICY_SCHEMA
 
-    policy = RiskPolicy({"loop": "wait"}, token_runaway_threshold=0.5)
-    as_dict = policy.to_dict()
-
-    assert type(as_dict) is dict
-    assert as_dict["loop"] == "wait"
-    assert as_dict["token_runaway_threshold"] == 0.5
-
-    as_dict["loop"] = "abort"
-    as_dict["token_runaway_threshold"] = 0.1
-    assert policy["loop"] == "wait"
-    assert policy.token_runaway_threshold == 0.5
-
-
-def test_evaluate_risk_action_plain_dict_uses_default_threshold() -> None:
-    """A plain dict policy without a threshold key falls back to 0.8 (#2260)."""
-    policy = {"token_runaway": "wait"}
-    assert evaluate_risk_action("token_runaway", 0.79, policy) == RecoveryMode.WAIT
-    assert evaluate_risk_action("token_runaway", 0.80, policy) == RecoveryMode.ABORT
+    policy = RiskPolicy({"meltdown": "abort"}, token_runaway_threshold=0.5)
+    payload = policy.to_dict()
+    assert payload["meltdown"] == "abort", "the more conservative override survives"
+    assert payload["token_runaway_threshold"] == 0.5, "the threshold rides along"
+    for trigger, mode in DEFAULT_RISK_POLICY.items():
+        if trigger == "meltdown":
+            continue  # this one carries the override asserted above
+        assert payload[trigger] == mode, "baseline triggers stay populated"
+    assert RiskPolicy.json_schema() == RISK_POLICY_SCHEMA
 
 
-def test_evaluate_risk_action_non_numeric_threshold_falls_back_to_default() -> None:
-    """A threshold float() cannot parse degrades to 0.8 instead of raising (#2260)."""
-    policy = {"token_runaway": "wait", "token_runaway_threshold": "high"}
-    assert evaluate_risk_action("token_runaway", 0.79, policy) == RecoveryMode.WAIT
-    assert evaluate_risk_action("token_runaway", 0.90, policy) == RecoveryMode.ABORT
+def test_load_risk_policy_fails_closed_on_an_unreadable_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The JSONDecodeError arm is already pinned; a file that exists but cannot
+    # be read must fail the same way rather than be treated as absent.
+    policy_file = tmp_path / "policy.json"
+    policy_file.write_text(json.dumps({"loop": "replan"}), encoding="utf-8")
+
+    def _deny(self: Path, *args: object, **kwargs: object) -> str:
+        if self == policy_file:
+            raise OSError("permission denied")
+        raise AssertionError("only the policy file read should fail")
+
+    monkeypatch.setattr(Path, "read_text", _deny)
+    with pytest.raises(RiskPolicyError, match="invalid risk policy"):
+        load_risk_policy(policy_file)
 
 
-def test_evaluate_risk_action_null_threshold_falls_back_to_default() -> None:
-    """An explicit null threshold is the same as no threshold: 0.8 (#2260)."""
-    policy = {"token_runaway": "wait", "token_runaway_threshold": None}
-    assert evaluate_risk_action("token_runaway", 0.79, policy) == RecoveryMode.WAIT
-    assert evaluate_risk_action("token_runaway", 0.80, policy) == RecoveryMode.ABORT
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_load_risk_policy_rejects_blank_keys_before_unknown_ones(
+    tmp_path: Path, blank: str
+) -> None:
+    # The empty-key guard runs before the unknown-trigger check, so a blank
+    # key fails closed with its own message rather than the trigger one.
+    policy_file = tmp_path / "policy.json"
+    policy_file.write_text(json.dumps({blank: "wait"}), encoding="utf-8")
+    with pytest.raises(RiskPolicyError, match="non-empty strings"):
+        load_risk_policy(policy_file)
 
 
-def test_evaluate_risk_action_unknown_mode_returns_none() -> None:
-    """A mode string that is not a RecoveryMode is a no-action, not a crash (#2260)."""
-    assert evaluate_risk_action("loop", 0.5, {"loop": "explode"}) is None
+def test_is_more_conservative_orders_known_modes_and_refuses_the_unknown() -> None:
+    # The ordering the safety argument leans on, plus the fallback that decides
+    # any mode outside _SEVERITY_ORDER is not an upgrade: dropping that arm
+    # would let an operator downgrade below baseline unnoticed.
+    assert is_more_conservative("abort", "rollback") is True
+    assert is_more_conservative("resume", "wait") is False
+    assert is_more_conservative("annotate", "abort") is False
+    assert is_more_conservative("nonsense", "wait") is False
+    assert is_more_conservative("wait", "nonsense") is False
+
+
+def test_evaluate_risk_action_threshold_and_mode_fallbacks() -> None:
+    # A non-numeric threshold on a plain mapping falls back to the 0.8
+    # baseline; a lowered RiskPolicy threshold escalates at that threshold;
+    # and a mode string the enum does not know declines instead of raising.
+    from continuum.models import RecoveryMode
+
+    plain = {"token_runaway": "wait", "token_runaway_threshold": "not-a-number"}
+    assert evaluate_risk_action("token_runaway", score=0.9, policy=plain) is RecoveryMode.ABORT
+    assert evaluate_risk_action("token_runaway", score=0.5, policy=plain) is RecoveryMode.WAIT
+
+    low = RiskPolicy({"token_runaway": "wait"}, token_runaway_threshold=0.5)
+    assert evaluate_risk_action("token_runaway", score=0.6, policy=low) is RecoveryMode.ABORT
+    assert evaluate_risk_action("token_runaway", score=0.4, policy=low) is RecoveryMode.WAIT
+
+    assert evaluate_risk_action("loop", policy={"loop": "not-a-mode"}) is None

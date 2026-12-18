@@ -20,6 +20,7 @@ from continuum.recovery import (
     RecoveryLedger,
     RecoveryLedgerEntry,
 )
+from continuum.security.hashing import stable_hash
 
 
 def _contract(
@@ -231,6 +232,115 @@ def test_new_run_during_legacy_compaction_keeps_its_attempt(
         assert [e.run_id for e in reopened.entries(run_id)] == [run_id]
         assert reopened.attempts(run_id) == 1
         assert reopened.verify(run_id) == (True, 1)
+
+
+def test_mixed_legacy_file_refuses_a_new_append(tmp_path: Path) -> None:
+    """A legacy file holding two run IDs must not be adopted by either of them.
+
+    ``save`` resolves the path without reading entries back, so this pins the
+    ownership guard in ``_path`` itself: if it is removed the write silently
+    lands in a file shared by two runs, and no read-side check ever runs.
+    """
+    legacy = tmp_path / "ledger-sales_2024.jsonl"
+    original = RecoveryLedger(MemoryLedgerBackend())
+    runs = ("sales:2024", "sales_2024")
+    for run_id in runs:
+        original.record_attempt(run_id)
+    data = "".join(json.dumps(original.entries(r)[0].to_record()) + "\n" for r in runs)
+    legacy.write_text(data, encoding="utf-8")
+
+    backend = FileLedgerBackend(str(tmp_path))
+    with pytest.raises(LedgerError):
+        backend.save(original.entries("sales:2024")[0])
+    assert legacy.read_text(encoding="utf-8") == data
+
+
+def test_empty_legacy_file_is_left_for_its_owner(tmp_path: Path) -> None:
+    """Compaction can truncate another run's file to zero bytes.
+
+    An existing but empty legacy file is a window, not an invitation: the run
+    must write to its own dedicated file and leave the empty path alone.
+    """
+    legacy = tmp_path / "ledger-run_1.jsonl"
+    legacy.write_text("", encoding="utf-8")
+
+    ledger = RecoveryLedger(FileLedgerBackend(str(tmp_path)))
+    assert ledger.record_attempt("run_1") == 1
+
+    assert legacy.read_text(encoding="utf-8") == ""
+    dedicated = [p for p in tmp_path.iterdir() if p.name.startswith("ledger2-")]
+    assert len(dedicated) == 1
+    assert ledger.attempts("run_1") == 1
+
+
+def test_safe_run_id_reuses_the_readable_legacy_filename(tmp_path: Path) -> None:
+    """Ids already safe for a filename keep the readable ``ledger-`` name.
+
+    Otherwise every existing healthy run would move to ``ledger2-`` after the
+    collision fix. Only the safe spelling may claim a new readable file: an
+    unsafe id that sanitizes to the same name must not take it first.
+    """
+    backend = FileLedgerBackend(str(tmp_path))
+    ledger = RecoveryLedger(backend)
+    ledger.record_attempt("sales:2024")
+    readable = tmp_path / "ledger-sales_2024.jsonl"
+    assert not readable.exists()
+
+    ledger.record_attempt("sales_2024")
+    assert backend._path("sales_2024") == str(readable)
+    assert [
+        json.loads(line)["run_id"] for line in readable.read_text(encoding="utf-8").splitlines()
+    ] == ["sales_2024"]
+
+
+def test_dedicated_file_stays_authoritative_when_legacy_name_frees_up(tmp_path: Path) -> None:
+    """Once a run is on its dedicated file, reuse of the legacy name must not split it.
+
+    A run forced to ``ledger2-`` because the readable name belonged to another
+    run keeps using it even after that file is archived away.
+    """
+    legacy = tmp_path / "ledger-sales_2024.jsonl"
+    original = RecoveryLedger(MemoryLedgerBackend())
+    original.record_attempt("sales:2024")
+    legacy.write_text(
+        json.dumps(original.entries("sales:2024")[0].to_record()) + "\n", encoding="utf-8"
+    )
+
+    ledger = RecoveryLedger(FileLedgerBackend(str(tmp_path)))
+    assert ledger.record_attempt("sales_2024") == 1
+    legacy.rename(tmp_path / "archived.jsonl")
+    assert ledger.record_attempt("sales_2024") == 2
+
+    reopened = RecoveryLedger(FileLedgerBackend(str(tmp_path)))
+    assert reopened.attempts("sales_2024") == 2
+
+
+def test_load_rejects_a_cross_id_read_from_a_shared_dedicated_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run ID mismatch must be loud instead of served as another run's history.
+
+    The dedicated file is named by a digest of the run ID, so two IDs only share
+    one on a collision. Pin the digest for this pair to force that resolution,
+    save through one ID, then read through the other: without the read-side
+    check the second ID would silently receive the first run's history.
+    """
+
+    def collide(value: object) -> str:
+        if isinstance(value, str) and value in {"sales:2024", "sales_2024"}:
+            return "shared-digest"
+        return stable_hash(value)
+
+    monkeypatch.setattr("continuum.recovery.ledger.stable_hash", collide)
+    backend = FileLedgerBackend(str(tmp_path))
+    RecoveryLedger(backend).record_attempt("sales:2024")
+
+    dedicated = Path(backend._path("sales:2024"))
+    assert dedicated.name == "ledger2-shared-digest.jsonl"
+    assert backend._path("sales_2024") == str(dedicated)
+
+    with pytest.raises(LedgerError, match="different run ID"):
+        RecoveryLedger(backend).entries("sales_2024")
 
 
 def test_file_backend_leaves_a_mixed_legacy_file_untouched(tmp_path: Path) -> None:

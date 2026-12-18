@@ -379,4 +379,16 @@ def test_drain_limit_answers_413_before_the_body_is_consumed(
     assert "too large to drain" in data
 
 
+def test_authorize_hitl_requires_env_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Missing CONTINUUM_DASHBOARD_TOKEN refuses mutations; matching token succeeds (#2476)."""
+    from continuum.dashboard.hitl import DEFAULT_HITL_TOKEN_ENV, HitlUnauthorized, authorize_hitl
+
+    monkeypatch.delenv(DEFAULT_HITL_TOKEN_ENV, raising=False)
+    with pytest.raises(HitlUnauthorized, match=DEFAULT_HITL_TOKEN_ENV):
+        authorize_hitl("anything")
+
+    monkeypatch.setenv(DEFAULT_HITL_TOKEN_ENV, "op-secret")
+    authorize_hitl("op-secret")
+
+
 EOF_MARK = None

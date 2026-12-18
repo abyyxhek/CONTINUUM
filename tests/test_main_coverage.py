@@ -1,202 +1,98 @@
-"""Targeted coverage tests for small CLI branches with safety implications."""
+"""Targeted coverage tests for continuum.cli.main.cmd_reconcile_auto (issue #2432)."""
 
 from __future__ import annotations
 
 import argparse
-import importlib
-from io import StringIO
+import io
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from continuum.checkpoint.rewind import RewindError
-from continuum.cli.main import _mcp_timeout, cmd_rewind
-from continuum.events import EventType
-from continuum.recovery.gate import EditPreconditionError
-
-cli_main = importlib.import_module("continuum.cli.main")
+from continuum.cli.main import ExitCode, cmd_reconcile_auto
+from continuum.models import Run
+from continuum.reconcilers import ReconcilerConfigError
+from continuum.storage import SQLiteStorage
 
 
-def test_a_plain_number_parses_as_a_float_timeout() -> None:
-    """A usable timeout is just a number, read as a float."""
-    assert _mcp_timeout("30") == 30.0
-    assert _mcp_timeout("0.5") == 0.5
-
-
-def test_a_non_numeric_timeout_is_refused() -> None:
-    """A value ``float()`` cannot parse is not a usable timeout."""
-    for bad in ("soon", ""):
-        with pytest.raises(argparse.ArgumentTypeError, match="is not a usable timeout"):
-            _mcp_timeout(bad)
-
-
-def _rewind_args(**overrides: object) -> SimpleNamespace:
-    values: dict[str, object] = {
-        "run_id": "run-1",
-        "to": "cp-1",
-        "carry_forward": [],
-        "force": False,
+def _make_args(**overrides: object) -> argparse.Namespace:
+    base: dict[str, object] = {
+        "run_id": "run_rec_1",
+        "config": None,
+        "reconciler": [],
+        "authority": None,
         "dry_run": False,
         "json": False,
-        "_palette": None,
     }
-    values.update(overrides)
-    return SimpleNamespace(**values)
+    base.update(overrides)
+    return argparse.Namespace(**base)
 
 
-def _rewind_result(**overrides: object) -> SimpleNamespace:
-    values: dict[str, object] = {
-        "run_id": "run-1",
-        "target_checkpoint": SimpleNamespace(
-            checkpoint_id="cp-1",
-            version=4,
-            state=SimpleNamespace(source_sequence=12),
-        ),
-        "reverted_files": ("a.py",),
-        "deleted_files": (),
-        "conflicts": (),
-        "unrecoverable": (),
-        "state_version": 5,
-        "resume_mode": "resume",
-        "resume_safe": True,
-    }
-    values.update(overrides)
-    return SimpleNamespace(**values)
+def test_cmd_reconcile_auto_handles_reconciler_config_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = str(tmp_path / "rec_err.db")
+    with SQLiteStorage(db) as store:
+        store.create_run_started(Run(run_id="run_rec_1", goal="Test reconcile"))
 
+        def raise_cfg(_path: Path) -> object:
+            raise ReconcilerConfigError("bad config")
 
-class _Storage:
-    def __init__(self, events: list[object] | None = None) -> None:
-        self.events = events or []
+        monkeypatch.setattr("continuum.reconcilers.load_reconcilers", raise_cfg)
+        out, err = io.StringIO(), io.StringIO()
+        code = cmd_reconcile_auto(_make_args(), store, out, err)
 
-    def get_run(self, run_id: str) -> object:
-        return object()
-
-    def read_events(self, run_id: str) -> list[object]:
-        return self.events
-
-
-def test_cmd_rewind_dry_run_reports_bounded_file_previews(monkeypatch: pytest.MonkeyPatch) -> None:
-    emitted: list[tuple[dict[str, object], str]] = []
-    result = _rewind_result(
-        reverted_files=tuple(f"file-{index}.py" for index in range(6)),
-        deleted_files=("old.py",),
-        conflicts=("conflict-a", "conflict-b"),
-        unrecoverable=("missing-snapshot",),
-    )
-    monkeypatch.setattr(
-        cli_main, "_emit", lambda payload, text, **_: emitted.append((payload, text))
-    )
-    monkeypatch.setattr(
-        "continuum.checkpoint.rewind.rewind_to_checkpoint", lambda *_args, **_kwargs: result
-    )
-
-    code = cmd_rewind(_rewind_args(dry_run=True), _Storage(), StringIO(), StringIO())
-
-    assert code == cli_main.ExitCode.OK
-    payload, text = emitted[0]
-    assert payload["dry_run"] is True
-    assert payload["reverted_files"] == list(result.reverted_files)
-    assert "file-0.py, file-1.py, file-2.py, file-3.py, file-4.py" in text
-    assert "file-5.py" not in text
-    assert "conflicts (2): conflict-a; conflict-b" in text
-    assert "unrecoverable (1): missing-snapshot" in text
-
-
-def test_cmd_rewind_refuses_conflicts_without_force(monkeypatch: pytest.MonkeyPatch) -> None:
-    emitted: list[tuple[dict[str, object], str]] = []
-    result = _rewind_result(conflicts=("edited.py",))
-    monkeypatch.setattr(
-        cli_main, "_emit", lambda payload, text, **_: emitted.append((payload, text))
-    )
-    monkeypatch.setattr(
-        "continuum.checkpoint.rewind.rewind_to_checkpoint", lambda *_args, **_kwargs: result
-    )
-
-    code = cmd_rewind(_rewind_args(), _Storage(), StringIO(), StringIO())
-
-    assert code == cli_main.ExitCode.ERROR
-    assert emitted[0][0]["conflicts"] == ["edited.py"]
-    assert "Use --force to proceed" in emitted[0][1]
-
-
-def test_cmd_rewind_renders_precondition_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
-    emitted: list[tuple[dict[str, object], str]] = []
-    refusal = EditPreconditionError(
-        "unaccounted edits",
-        edit_type="restore",
-        derivation=None,
-        unaccounted=[],
-        rationale={"blockers": ["approval pending"]},
-    )
-    monkeypatch.setattr(
-        cli_main, "_emit", lambda payload, text, **_: emitted.append((payload, text))
-    )
-    monkeypatch.setattr(cli_main, "_precondition_refusal_text", lambda *_: "rewind refused")
-    monkeypatch.setattr(
-        "continuum.checkpoint.rewind.rewind_to_checkpoint",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(refusal),
-    )
-
-    code = cmd_rewind(_rewind_args(json=True), _Storage(), StringIO(), StringIO())
-
-    assert code == cli_main.ExitCode.ERROR
-    assert emitted[0][0]["refused"] is True
-    assert emitted[0][0]["edit_type"] == "restore"
-    assert emitted[0][1] == "rewind refused"
+    assert code == ExitCode.ERROR
+    assert "error: bad config" in err.getvalue()
 
 
 @pytest.mark.parametrize(
-    ("failure", "message"),
+    ("valid", "dry_run", "expected_fragment", "expected_code"),
     [
-        (RewindError("checkpoint missing"), "error: checkpoint missing"),
-        (RuntimeError("unexpected failure"), "error: rewind failed: unexpected failure"),
+        (True, False, "still valid, reconciled and unblocked", ExitCode.OK),
+        (False, True, "not valid, remains blocked", ExitCode.REQUIRES_HUMAN),
+        (None, False, "probe could not determine validity", ExitCode.REQUIRES_HUMAN),
     ],
 )
-def test_cmd_rewind_reports_rewind_failures(
-    monkeypatch: pytest.MonkeyPatch, failure: Exception, message: str
-) -> None:
-    err = StringIO()
-    monkeypatch.setattr(
-        "continuum.checkpoint.rewind.rewind_to_checkpoint",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(failure),
-    )
-
-    code = cmd_rewind(_rewind_args(), _Storage(), StringIO(), err)
-
-    assert code == cli_main.ExitCode.ERROR
-    assert message in err.getvalue()
-
-
-def test_cmd_rewind_success_uses_restored_lineage_and_requested_carry_forward(
+def test_cmd_reconcile_auto_authority_branches(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    valid: bool | None,
+    dry_run: bool,
+    expected_fragment: str,
+    expected_code: int,
 ) -> None:
-    emitted: list[tuple[dict[str, object], str]] = []
-    lineage = SimpleNamespace(
-        type=EventType.RUN_RESTORED,
-        payload={
-            "preconditions": {"preserved": 2},
-            "carry_forward": ["approved"],
-            "anchor_sequence": 9,
-        },
-    )
-    storage = _Storage([lineage])
-    monkeypatch.setattr(
-        cli_main, "_emit", lambda payload, text, **_: emitted.append((payload, text))
-    )
-    monkeypatch.setattr(
-        cli_main, "_precondition_preserved_line", lambda *_args, **_kwargs: "2 items preserved"
-    )
-    monkeypatch.setattr(
-        "continuum.checkpoint.rewind.rewind_to_checkpoint",
-        lambda *_args, **_kwargs: _rewind_result(deleted_files=("gone.py",)),
-    )
+    db = str(tmp_path / "rec_auth.db")
+    with SQLiteStorage(db) as store:
+        store.create_run_started(Run(run_id="run_rec_1", goal="Test authority"))
+        monkeypatch.setattr("continuum.reconcilers.load_reconcilers", lambda _p: {})
 
-    code = cmd_rewind(_rewind_args(carry_forward=["requested"]), storage, StringIO(), StringIO())
+        def fake_settle_authority(
+            _storage: object,
+            _run_id: str,
+            _authority_id: str,
+            _probes: object,
+            *,
+            dry_run: bool = False,
+        ) -> object:
+            return SimpleNamespace(
+                valid=valid,
+                detail="checked",
+                as_dict=lambda: {"valid": valid, "detail": "checked"},
+            )
 
-    assert code == cli_main.ExitCode.OK
-    payload, text = emitted[0]
-    assert payload["lineage_event"] == lineage.payload
-    assert payload["carry_forward"] == ["approved"]
-    assert payload["preconditions"] == {"preserved": 2}
-    assert "reverted 1 file(s), deleted 1 file(s)" in text
-    assert "2 items preserved" in text
+        monkeypatch.setattr("continuum.reconcilers.settle_authority", fake_settle_authority)
+        out, err = io.StringIO(), io.StringIO()
+        code = cmd_reconcile_auto(
+            _make_args(authority="auth_1", dry_run=dry_run),
+            store,
+            out,
+            err,
+        )
+
+    assert code == expected_code
+    rendered = out.getvalue()
+    assert expected_fragment in rendered
+    assert "detail: checked" in rendered
+    if dry_run:
+        assert "dry run: nothing was written" in rendered

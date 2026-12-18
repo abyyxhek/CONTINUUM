@@ -3269,3 +3269,100 @@ async def test_a_drifted_reclaim_of_a_completed_action_answers_at_budget(
     assert drifted["external_id"] == "INV-001.sent"
     assert drifted["previous_result"] == {"cents": 500}
     assert drifted["action_key"] == done["action_key"]
+
+
+@pytest.mark.asyncio
+async def test_confirming_rejects_blank_scope_entry_without_writing() -> None:
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    with _confirming_server() as (server, ctx):
+        await seed_run(server)
+        before = ctx.storage.read_all_events("run_1")
+        with pytest.raises(ToolError, match="scope must be one of"):
+            await _confirm(server, run_id="run_1", scope=["goal", " "])
+        assert ctx.storage.read_all_events("run_1") == before
+
+
+@pytest.mark.asyncio
+async def test_confirming_bare_run_without_checkpoint_refuses() -> None:
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    with _confirming_server() as (server, ctx):
+        ctx.storage.create_run(Run(run_id="run_1", goal="g"))
+        assert ctx.storage.latest_checkpoint("run_1") is None
+        assert ctx.storage.read_all_events("run_1") == []
+
+        with pytest.raises(ToolError, match="has no goal: the log never recorded RUN_STARTED"):
+            await _confirm(server, run_id="run_1")
+
+        # Pin the existing write-before-refusal behavior, not the desired contract.
+        events = ctx.storage.read_all_events("run_1")
+        assert [event.type for event in events] == [EventType.REVIEW_CONFIRMED]
+        assert events[0].source is Origin.HUMAN
+        assert events[0].payload["components"] == ["goal", "progress"]
+        assert ctx.storage.latest_checkpoint("run_1") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scope", "components", "safe"),
+    [
+        (["goal"], ["goal"], False),
+        ([], ["goal", "progress"], True),
+        (None, ["goal", "progress"], True),
+    ],
+)
+async def test_confirming_without_checkpoint_returns_resume_payload(
+    scope: list[str] | None, components: list[str], safe: bool
+) -> None:
+    with _confirming_server() as (server, ctx):
+        await seed_run(server)
+        assert ctx.storage.latest_checkpoint("run_1") is None
+
+        payload = await _confirm(server, run_id="run_1", scope=scope)
+        decision = ctx.adapter.resume("run_1")
+
+        assert payload == {
+            "run_id": "run_1",
+            "mode": decision.mode.value,
+            "safe": decision.safe,
+            "next_allowed_action": decision.next_allowed_action,
+            "report": decision.render(),
+        }
+        assert payload["safe"] is safe
+        assert _confirmed_components(ctx) == components
+
+
+@pytest.mark.asyncio
+async def test_confirming_high_risk_action_returns_immediate_review(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    policy = Path(".continuum/escalation.json")
+    policy.parent.mkdir()
+    policy.write_text(
+        json.dumps({"blast_radius_threshold": 0.8, "risk_weights": {"mem_delete": 0.9}}),
+        encoding="utf-8",
+    )
+
+    with _confirming_server() as (server, ctx):
+        await seed_run(server)
+        payload = await _confirm(
+            server, run_id="run_1", action_type="mem_delete", arguments={"key": "item"}
+        )
+
+        events = ctx.storage.read_all_events("run_1")
+        requests = [event for event in events if event.type is EventType.APPROVAL_REQUESTED]
+        assert len(requests) == 1
+        request = requests[0]
+        assert request.source is Origin.EXTERNAL_AGENT
+        assert payload == {
+            "status": "requires_immediate_review",
+            "review_id": request.payload["review_id"],
+            "actionable": True,
+            "risk_score": 0.9,
+            "message": "Action exceeds blast radius threshold and requires immediate human confirmation.",
+        }
+        assert request.payload["immediate"] is True
+        assert request.payload["parked"] is False
+        assert not any(event.type is EventType.REVIEW_CONFIRMED for event in events)
