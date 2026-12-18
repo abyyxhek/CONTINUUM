@@ -1160,9 +1160,19 @@ def test_an_empty_argv_is_not_a_managed_entry() -> None:
     assert mcp_install._is_managed_argv([]) is False
 
 
-def test_a_non_list_argv_is_not_a_managed_entry() -> None:
+@pytest.mark.parametrize(
+    "argv",
+    [
+        (),
+        ("continuum-mcp", "--db", "/tmp/state.db"),
+        {"continuum-mcp": "--db /tmp/state.db"},
+        "continuum-mcp --db /tmp/state.db",
+    ],
+    ids=["empty-tuple", "managed-tuple", "object", "string"],
+)
+def test_a_non_list_argv_is_not_a_managed_entry(argv: object) -> None:
     """A settings file can hold any JSON value; only a list of args is ours."""
-    assert mcp_install._is_managed_argv(()) is False
+    assert mcp_install._is_managed_argv(argv) is False  # type: ignore[arg-type]
 
 
 def test_a_console_script_under_another_spelling_is_still_managed(tmp_path: Path) -> None:
