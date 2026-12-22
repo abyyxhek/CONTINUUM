@@ -31,18 +31,14 @@ def test_unparseable_origin_is_unverified(raw: str) -> None:
     assert is_derived_unverified(payload) is True
 
 
-@pytest.mark.parametrize(
-    "origin", [Origin.LLM, Origin.EXTERNAL_AGENT, Origin.IMPORTED]
-)
+@pytest.mark.parametrize("origin", [Origin.LLM, Origin.EXTERNAL_AGENT, Origin.IMPORTED])
 def test_self_certified_origin_is_unverified(origin: Origin) -> None:
     payload = {"derived_origin": origin.value}
     assert derived_label(payload) == f"unverified (derived from {origin.value})"
     assert is_derived_unverified(payload) is True
 
 
-@pytest.mark.parametrize(
-    "origin", [Origin.DETERMINISTIC, Origin.HUMAN, Origin.EXTERNAL_MONITOR]
-)
+@pytest.mark.parametrize("origin", [Origin.DETERMINISTIC, Origin.HUMAN, Origin.EXTERNAL_MONITOR])
 def test_trusted_origin_is_verified(origin: Origin) -> None:
     payload = {"derived_origin": origin.value}
     assert derived_label(payload) == f"derived from {origin.value}"

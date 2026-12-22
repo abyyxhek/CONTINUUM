@@ -133,3 +133,112 @@ def test_resolve_via_ledger_returns_expected_hash_on_match() -> None:
         ledger=ledger,
     )
     assert result == stable_hash({"type": "archive_file", "tokens": ["FILE-88"]})
+
+
+def test_folded_ledger_with_records_refuses_token_fallback() -> None:
+    class Ledger:
+        def folded(self):
+            return {
+                "existing": {
+                    "action_type": "other.action",
+                    "arguments": {"invoice": "INV-001"},
+                }
+            }
+
+    result = idemp_mod.resolve_authorization_id(
+        "test.action",
+        arguments={"invoice": "INV-001"},
+        ledger=Ledger(),
+    )
+
+    assert result is None
+
+
+def test_all_ledger_with_records_refuses_token_fallback() -> None:
+    class Ledger:
+        def all(self):
+            return [
+                {
+                    "action_type": "other.action",
+                    "arguments": {"invoice": "INV-001"},
+                }
+            ]
+
+    result = idemp_mod.resolve_authorization_id(
+        "test.action",
+        arguments={"invoice": "INV-001"},
+        ledger=Ledger(),
+    )
+
+    assert result is None
+
+
+def test_ledger_accessor_exception_refuses_token_fallback() -> None:
+    class Ledger:
+        def folded(self):
+            raise RuntimeError("ledger unavailable")
+
+    result = idemp_mod.resolve_authorization_id(
+        "test.action",
+        arguments={"invoice": "INV-001"},
+        ledger=Ledger(),
+    )
+
+    assert result is None
+
+
+def test_ledger_without_accessor_refuses_token_fallback() -> None:
+    result = idemp_mod.resolve_authorization_id(
+        "test.action",
+        arguments={"invoice": "INV-001"},
+        ledger=object(),
+    )
+
+    assert result is None
+
+
+def test_ledger_resolution_exception_falls_back_to_tokens(monkeypatch) -> None:
+    original_identity_tokens = idemp_mod.identity_tokens
+    calls = 0
+
+    def fail_once(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+
+        if calls == 1:
+            raise RuntimeError("ledger resolution failed")
+
+        return original_identity_tokens(*args, **kwargs)
+
+    monkeypatch.setattr(idemp_mod, "identity_tokens", fail_once)
+
+    result = idemp_mod.resolve_authorization_id(
+        "test.action",
+        arguments={"invoice": "INV-001"},
+        ledger=object(),
+    )
+
+    assert result is not None
+    assert calls == 2
+
+
+def test_empty_arguments_produce_no_leaf_tokens() -> None:
+    result = idemp_mod.resolve_authorization_id(
+        "test.action",
+        arguments={},
+    )
+
+    assert result is None
+
+
+def test_empty_canonical_tokens_return_none(monkeypatch) -> None:
+    monkeypatch.setattr(idemp_mod, "identity_tokens", lambda *args, **kwargs: {"invoice"})
+    monkeypatch.setattr(idemp_mod, "leaf_tokens", lambda tokens: {"invoice"})
+    monkeypatch.setattr(idemp_mod, "_canonical_leaf_tokens", lambda tokens: set())
+
+    result = idemp_mod.resolve_authorization_id(
+        "test.action",
+        arguments={"invoice": "INV-001"},
+    )
+
+    assert result is None
