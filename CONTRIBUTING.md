@@ -13,7 +13,7 @@ is the orientation guide: where the architecture north star lives, what `STATUS.
 ## Table of Contents
 
 - [A Good First Issue Is the Right Place to Start](#a-good-first-issue-is-the-right-place-to-start)
-- [Labels Worth Knowing](#labels-worth-knowing)
+- [Labels worth knowing](#labels-worth-knowing)
 - [Prerequisites](#prerequisites)
 - [Setup](#setup)
 - [Running the Tests](#running-the-tests)
@@ -49,27 +49,6 @@ Here is what is expected of a first pull request:
 To get started today, open [#1661](https://github.com/Cyrax321/CONTINUUM/issues/1661),
 choose an unclaimed task, leave a comment stating you would like to work on it,
 and follow the [Setup](#setup) section below.
-
----
-
-## Labels Worth Knowing
-
-Issue labels identify where help is needed and how tasks are scoped:
-
-| Label | Description |
-|---|---|
-| `good first issue` | Well-scoped entry-level tasks that name the exact files to modify. |
-| `help wanted` | Open contributor items where community assistance is actively sought. |
-| `hacktoberfest` | Issues participating in Hacktoberfest. Help is wanted on all of them. |
-| `documentation` | Guides, API reference pages, translated READMEs, and doc links. |
-| `tests` | Unit tests, regression tests, and coverage for untested modules. |
-| `bug` | Confirmed behavioral bugs, regressions, or incorrect error handling. |
-
-Issues participating in Hacktoberfest carry both the `hacktoberfest` and
-`help wanted` labels. You can filter the issue tracker by the
-[`good first issue`](https://github.com/Cyrax321/CONTINUUM/labels/good%20first%20issue)
-or [`hacktoberfest`](https://github.com/Cyrax321/CONTINUUM/labels/hacktoberfest)
-labels today to find an unassigned issue and begin contributing.
 
 ---
 
@@ -116,10 +95,14 @@ that with no response, comment on your PR to nudge, or ask in
 | `bug` | Something is broken and needs fixing. |
 
 `good first issue`, `help wanted`, `hacktoberfest`, and `bug` are applied to
-issues by hand. The area labels, including `documentation` and `tests`, are
-applied to PRs by `.github/labeler.yml` from the paths a PR touches, so your PR
-labels itself. Help is wanted on every `hacktoberfest` issue, and each one also
-carries `good first issue`, so that filter alone finds the work.
+issues by hand (or by `scripts/gen_good_first_issues.py --create`, which applies
+`good first issue`, `help wanted`, `hacktoberfest`, `hacktoberfest-accepted`,
+and `tests` to funnel-generated drafts). The area labels, including
+`documentation` and `tests` (along with `adapter`, `state`, `detector`, `cli`,
+`mcp`, `benchmark`, `ci`, and `research`), are applied to PRs by
+`.github/labeler.yml` from the paths a PR touches, so your PR labels itself.
+Help is wanted on every `hacktoberfest` issue, and each one also carries
+`good first issue`, so that filter alone finds the work.
 
 A concrete thing you can do today: open the
 [issue tracker](https://github.com/Cyrax321/CONTINUUM/issues), filter by
