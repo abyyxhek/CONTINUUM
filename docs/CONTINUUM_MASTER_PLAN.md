@@ -257,11 +257,11 @@ full provenance-mapping coverage; self-certification regression (validator-level
 
 ---
 
-## 5. Issues (open, with disposition)
+## 5. Issues (historical record and open questions)
 
-### 5.1 Open contributor issues (from STATUS.md launch audit)
+### 5.1 Resolved launch-audit issues (from STATUS.md launch audit)
 
-These are real but non-launch-critical; left open as contributor work.
+Historical launch-audit issues; all nine are closed on GitHub and recorded as resolved in `STATUS.md`. For current contributor work, check the [live good-first-issue tracker](https://github.com/Under-Research-Labs/CONTINUUM/issues?q=is%3Aopen+label%3A%22good+first+issue%22) or pinned start-here issue [#2288](https://github.com/Under-Research-Labs/CONTINUUM/issues/2288).
 
 | Issue | One-line impact | Disposition |
 | --- | --- | --- |
@@ -392,9 +392,8 @@ a known falsifiable test, so it can be picked up without re-deriving context.
   change -> RESUME" case).
 - **Effort.** Medium (and urgent given the closing unbenchmarked gap).
 
-### 7.6 Small open issues (contributor work, low risk)
-- #29, #30, #33, #34, #36, #42, #43, #45, #49 from section 5.1. Each is
-  isolated and independently fixable; good first issues.
+### 7.6 Current contributor work
+- For isolated, low-risk tasks, pick an unclaimed issue from the [live `good first issue` tracker](https://github.com/Under-Research-Labs/CONTINUUM/issues?q=is%3Aopen+label%3A%22good+first+issue%22) or the pinned start-here issue [#2288](https://github.com/Under-Research-Labs/CONTINUUM/issues/2288). (Issues #29, #30, #33, #34, #36, #42, #43, #45, and #49 in section 5.1 are resolved.)
 
 ### 7.7 Open questions to resolve (cheap, high information)
 - File the `checkpoint_version: 0` on resume observation as an issue; decide

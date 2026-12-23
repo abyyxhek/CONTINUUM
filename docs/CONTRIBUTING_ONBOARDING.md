@@ -63,7 +63,7 @@ To get an automated maintainer review, assign `anya-research` as a reviewer or c
 
 ## Issue labels and where to pick work
 
-Phase issues use labels like `phase-1`, `phase-2`, `phase-3`, `phase-4`, `phase-5`, `phase-6`, and `benchmark`. Filter with `gh issue list --label phase-2` or via the web label view. Small isolated fixes live under `good first issue` and the open contributor issues listed in `docs/CONTINUUM_MASTER_PLAN.md` section 5.1. Before opening a new issue or PR, check `.github/ISSUE_TEMPLATE/` and `.github/PULL_REQUEST_TEMPLATE.md` for the actual templates and follow them exactly.
+Phase issues use labels like `phase-1`, `phase-2`, `phase-3`, `phase-4`, `phase-5`, `phase-6`, and `benchmark`. Filter with `gh issue list --label phase-2` or via the web label view. Small isolated fixes live under `good first issue` in the [live issue tracker](https://github.com/Under-Research-Labs/CONTINUUM/issues?q=is%3Aopen+label%3A%22good+first+issue%22) and the pinned start-here issue [#2288](https://github.com/Under-Research-Labs/CONTINUUM/issues/2288). Before opening a new issue or PR, check `.github/ISSUE_TEMPLATE/` and `.github/PULL_REQUEST_TEMPLATE.md` for the actual templates and follow them exactly.
 
 ## Recovery walkthrough
 
