@@ -29,8 +29,8 @@ is the orientation guide: where the architecture north star lives, what `STATUS.
 
 ## A Good First Issue Is the Right Place to Start
 
-If you are new to CONTINUUM, the best place to start is the tracking issue
-[#1661](https://github.com/Cyrax321/CONTINUUM/issues/1661). It gathers verified,
+If you are new to CONTINUUM, the best place to start is the pinned start-here issue
+[#2288](https://github.com/Under-Research-Labs/CONTINUUM/issues/2288). It gathers verified,
 scoped tasks across documentation, missing test coverage, and packaging. Each
 task names the exact file it touches so you never need to guess where to make
 changes.
@@ -46,7 +46,7 @@ Here is what is expected of a first pull request:
   you encounter unexpected behavior, leave a comment on the issue describing
   where you are blocked. Asking a question is a valuable contribution.
 
-To get started today, open [#1661](https://github.com/Cyrax321/CONTINUUM/issues/1661),
+To get started today, open the pinned start-here issue [#2288](https://github.com/Under-Research-Labs/CONTINUUM/issues/2288),
 choose an unclaimed task, leave a comment stating you would like to work on it,
 and follow the [Setup](#setup) section below.
 
@@ -55,8 +55,8 @@ and follow the [Setup](#setup) section below.
 ## Where to start: good first issues
 
 If this is your first contribution, start with a
-[good first issue](https://github.com/Cyrax321/CONTINUUM/issues?q=label%3A%22good+first+issue%22+is%3Aopen).
-The [tracking issue](https://github.com/Cyrax321/CONTINUUM/issues/1661) lists the
+[good first issue](https://github.com/Under-Research-Labs/CONTINUUM/issues?q=label%3A%22good+first+issue%22+is%3Aopen).
+The [pinned start-here issue (#2288)](https://github.com/Under-Research-Labs/CONTINUUM/issues/2288) lists the
 current batch. Every entry on it names the exact file it touches and was verified
 against `main`, so you can tell before reading any code whether a task is yours.
 
