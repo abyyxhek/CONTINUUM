@@ -313,6 +313,24 @@ class TestCheckpointNodeAndStateExtraction:
         adapter = LangChainAgentAdapter(store, state_to_semantic=lambda state: marker)
         assert adapter.extract_semantic_state({"goal": "ignored"}) is marker
 
+    def test_extract_semantic_state_uses_default_converter(self, store: SQLiteStorage) -> None:
+        """Without a custom converter, the public method extracts the supplied state."""
+        from continuum.adapters.langchain import LangChainAgentAdapter
+
+        adapter = LangChainAgentAdapter(store)
+        semantic = adapter.extract_semantic_state(
+            {
+                "continuum_run_id": "r_default",
+                "goal": "resume the task",
+                "completed_count": 2,
+                "total_count": 5,
+            }
+        )
+        assert semantic.run_id == "r_default"
+        assert semantic.goal.description == "resume the task"
+        assert semantic.progress.completed == 2
+        assert semantic.progress.total == 5
+
     def test__extract_semantic_state_defaults_each_field(self, store: SQLiteStorage) -> None:
         """Missing fields fall back per field, not as a whole."""
         from continuum.adapters.langchain import LangChainAgentAdapter
