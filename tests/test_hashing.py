@@ -151,3 +151,21 @@ def test_canonical_sanitize_never_raises_on_ambiguous_keys() -> None:
     # Coercion collided. Dropping a value would lose data, so the whole mapping
     # falls back to its repr.
     assert isinstance(canonical_sanitize({1: "a", "1": "b"}), str)
+
+
+def test_canonical_sanitize_converts_model_dump_values() -> None:
+    goal = Goal(description="Analyze 10,000 documents", version=3)
+    got = canonical_sanitize(goal)
+    assert isinstance(got, dict)
+    assert got == canonical_sanitize(goal.model_dump(mode="json"))
+    assert got["description"] == "Analyze 10,000 documents"
+    assert got["version"] == 3
+
+
+def test_canonical_sanitize_degrades_noncanonical_model_dump_values() -> None:
+    class _Stub:
+        def model_dump(self, *, mode: str) -> dict[str, object]:
+            return {"amount": Decimal("1.5"), "name": "x"}
+
+    result = canonical_sanitize(_Stub())
+    assert result == {"amount": "Decimal('1.5')", "name": "x"}
