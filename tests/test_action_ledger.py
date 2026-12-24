@@ -1731,6 +1731,29 @@ def test_folded_action_cache_invalidates_on_non_contiguous_record(
     assert writer1.get("k_intervene") is not None
 
 
+def test_folded_action_cache_survives_non_action_events(store: SQLiteStorage) -> None:
+    """A non-action event must not force a full ledger refold (issue #2023)."""
+    ledger = ActionLedger(store, "run_1")
+    outcome = ledger.claim("github.create_issue", {"title": "Issue C"})
+    assert ledger.get(outcome.key) is not None
+
+    reads = {"n": 0}
+    original = store.read_events
+
+    def counting_read_events(run_id: str, **kwargs: object) -> object:
+        reads["n"] += 1
+        return original(run_id, **kwargs)  # type: ignore[arg-type]
+
+    store.read_events = counting_read_events  # type: ignore[method-assign]
+    try:
+        store.append_event("run_1", EventType.DECISION_CREATED, {"name": "intervening"})
+        action = ledger.get(outcome.key)
+    finally:
+        store.read_events = original  # type: ignore[method-assign]
+    assert action is not None
+    assert reads["n"] == 1
+
+
 def test_fold_action_events_never_demotes_completed_action() -> None:
     """A trailing STARTED or UNKNOWN snapshot must not demote COMPLETED (#1972)."""
     from types import SimpleNamespace

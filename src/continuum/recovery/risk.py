@@ -271,6 +271,17 @@ _FACT_GATHERING_RE = re.compile(
 _EXPLICIT_ANCHOR_KEYS = ("last_verified_step", "fact_gathering_step", "rollback_target")
 
 
+def _id_terms(step_id: str) -> str:
+    """Split identifier separators so whole-token matching sees the id's words.
+
+    ``_`` is a word character, so ``\\bfetch\\b`` never matches
+    ``fetch_user_profile``. Replacing ``_``, ``.`` and ``-`` with spaces lets
+    the existing boundaries do their job on the id half without weakening the
+    substring guard (issue #2022).
+    """
+    return re.sub(r"[_.\\-]+", " ", step_id)
+
+
 def _verified_kinds() -> frozenset[PlanStepStatus]:
     return frozenset((PlanStepStatus.VERIFIED, PlanStepStatus.COMPLETED))
 
@@ -319,13 +330,20 @@ def _candidates_before_cascade(plan: list[PlanStep], trigger_step_id: str | None
         return list(plan)
     boundary = plan[trigger_index].provenance.source_sequence
     ancestors = _ancestors({s.step_id: s for s in plan}, trigger_step_id)
+    # The stored-plan position is only an order signal when the plan carries
+    # no execution order at all: no dependency edges and no recorded
+    # sequences. When either is present, a step sorted before the trigger can
+    # still have run after the cascade, and admitting it lets the ranking pick
+    # a post-cascade anchor (issue #2021).
+    plan_has_order = bool(ancestors) or any(s.provenance.source_sequence is not None for s in plan)
     candidates: list[PlanStep] = []
     for index, step in enumerate(plan):
         if index == trigger_index:
             continue
         sequence = step.provenance.source_sequence
         recorded_earlier = sequence is not None and boundary is not None and sequence < boundary
-        if index < trigger_index or step.step_id in ancestors or recorded_earlier:
+        positional = (index < trigger_index) and not plan_has_order
+        if positional or step.step_id in ancestors or recorded_earlier:
             candidates.append(step)
     return candidates
 
@@ -374,7 +392,7 @@ def locate_last_fact_gathering_step(
         s
         for s in candidates
         if s.status in verified_kinds
-        and _FACT_GATHERING_RE.search(f"{s.step_id} {s.description}".lower())
+        and _FACT_GATHERING_RE.search(f"{_id_terms(s.step_id)} {s.description}".lower())
     ]
     if factual:
         best = max(
