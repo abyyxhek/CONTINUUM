@@ -627,6 +627,33 @@ def test_full_validation_flags_a_self_certified_finding() -> None:
     assert not outcome.safe
 
 
+def test_full_validation_flags_a_self_certified_decision() -> None:
+    """A valid decision with self-certified provenance requires review (#2581)."""
+    outcome = validate_state(
+        state(
+            external_dependencies=[ExternalDependency(resource="dataset", version="v3")],
+            decisions=[
+                Decision(
+                    decision_id="d_llm",
+                    decision="proceed with batch",
+                    status=StateStatus.VALID,
+                    provenance=Provenance(origin=Origin.LLM, source_sequence=10),
+                )
+            ],
+        ),
+        checkpoint_environment=capture("run_4821", StaticProvider(dataset="v3")),
+        current_environment=capture("run_4821", StaticProvider(dataset="v3")),
+    )
+    entry = next(
+        e
+        for e in outcome.report.statuses
+        if e.component is Component.DECISION and e.component_id == "d_llm"
+    )
+    assert entry.status is StateStatus.REQUIRES_REVIEW
+    assert entry.detail == "derived from llm and not independently verified"
+    assert not outcome.safe
+
+
 def test_scoped_revalidation_spares_an_out_of_scope_self_certified_finding() -> None:
     """A scoped repair of ``dataset`` must not re-taint a self-certified finding
     that has nothing to do with ``dataset``.
