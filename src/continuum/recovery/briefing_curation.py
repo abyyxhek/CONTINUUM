@@ -33,6 +33,8 @@ rehydrate, deterministically and conservatively:
 
 from __future__ import annotations
 
+import json
+import logging
 from typing import TYPE_CHECKING, Any
 
 from continuum.events import EventType
@@ -45,6 +47,8 @@ if TYPE_CHECKING:
 
 __all__ = ["curate_briefing", "render_curated_briefing"]
 
+logger = logging.getLogger(__name__)
+
 #: Caps per section. The briefing is a hook payload - it rides into every
 #: new session's context, so it must stay small by construction. Same
 #: spirit as the 4096-char reasoning-summary cap.
@@ -53,6 +57,8 @@ _MAX_AGENT_PLAN_ITEMS = 3
 _MAX_AGENT_DECISIONS = 3
 _MAX_AGENT_OPEN_QUESTIONS = 3
 _MAX_AGENT_WORKING_SET = 5
+_MAX_COMPLETED_ACTIONS = 10
+_COMPLETED_VALUE_CAP = 80
 
 #: The three provenance tiers a section can carry, most trusted first.
 _PROVENANCE_VERIFIED = "verified"
@@ -136,6 +142,88 @@ def _quarantine(state: Any) -> list[dict[str, str]]:
     return quarantined[:_MAX_QUARANTINE_ITEMS]
 
 
+def _compact_value(value: Any, cap: int = _COMPLETED_VALUE_CAP) -> str:
+    """Render a value on one bounded line for the completed-actions list."""
+    if isinstance(value, str):
+        text = value
+    else:
+        try:
+            text = json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
+        except Exception:
+            text = str(value)
+    text = " ".join(text.splitlines())
+    text = "".join(ch if ch.isprintable() else " " for ch in text)
+    if len(text) > cap:
+        text = text[: cap - 3] + "..."
+    return text
+
+
+def _completed_action_lines(storage: Storage, run_id: str) -> list[str]:
+    """Completed ledger actions as a bounded, deterministic list of lines.
+
+    The semantic state drops completed work, so a fresh session that reads
+    only the projection cannot see which side effects already happened and
+    may repeat them through a route outside the ledger (issue #2621). Fold
+    the ledger events to recover the terminal records. Only COMPLETED actions
+    are listed: failed and in-flight slots are reported elsewhere (the
+    recovery verdict and quarantine), so repeating them is a separate
+    decision. The newest ``_MAX_COMPLETED_ACTIONS`` are shown with a count of
+    the older ones omitted, so a long run cannot bloat the hook payload.
+    """
+    try:
+        events = list(storage.read_all_events(run_id))
+    except Exception:
+        logger.warning("could not read action ledger events for run %s", run_id, exc_info=True)
+        return []
+    from continuum.actions.ledger import fold_action_events
+    from continuum.models import ActionStatus
+
+    folded = fold_action_events(events)
+    rendered_keys: dict[str, str] = {}
+    for event in events:
+        payload = getattr(event, "payload", None)
+        if not isinstance(payload, dict):
+            continue
+        key = payload.get("key")
+        rendered = payload.get("rendered_key")
+        if key and rendered:
+            rendered_keys[str(key)] = str(rendered)
+    completed = [
+        (key, action) for key, action in folded.items() if action.status is ActionStatus.COMPLETED
+    ]
+    if not completed:
+        return []
+    completed.sort(
+        key=lambda pair: (
+            str(pair[1].completed_at or pair[1].created_at),
+            str(pair[0]),
+        )
+    )
+    hidden = max(len(completed) - _MAX_COMPLETED_ACTIONS, 0)
+    shown = completed[len(completed) - _MAX_COMPLETED_ACTIONS :] if hidden else completed
+    lines: list[str] = []
+    for key, action in shown:
+        rendered = rendered_keys.get(str(key))
+        if rendered:
+            identity = f"key={_compact_value(rendered)}"
+        elif action.arguments:
+            identity = f"args={_compact_value(dict(action.arguments))}"
+        else:
+            identity = f"key={_compact_value(str(key))}"
+        if action.external_id:
+            reference = _compact_value(action.external_id)
+        elif action.result is not None:
+            reference = _compact_value(action.result)
+        else:
+            reference = "-"
+        lines.append(
+            f"completed {_compact_value(str(action.action_type))} {identity} result={reference}"
+        )
+    if hidden:
+        lines.append(f"... and {hidden} earlier completed action(s) not shown")
+    return lines
+
+
 def curate_briefing(storage: Storage, run_id: str, decision: RecoveryDecision) -> dict[str, Any]:
     """Build the curated resume context for ``run_id``. Pure and deterministic.
 
@@ -191,6 +279,18 @@ def curate_briefing(storage: Storage, run_id: str, decision: RecoveryDecision) -
             "lines": state_lines,
         }
     )
+
+    # -- system: completed side effects from the ledger ---------------------- #
+    completed_lines = _completed_action_lines(storage, run_id)
+    if completed_lines:
+        sections.append(
+            {
+                "title": "completed side effects (system-derived, from the ledger)",
+                "provenance": _PROVENANCE_SYSTEM,
+                "reason": "recorded as completed in the ledger; do not repeat them (issue #2621)",
+                "lines": completed_lines,
+            }
+        )
 
     # -- system: attempt lessons and trajectory reports ---------------------- #
     if state.attempt_lessons:

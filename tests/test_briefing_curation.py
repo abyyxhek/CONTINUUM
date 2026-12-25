@@ -706,3 +706,70 @@ def test_an_empty_contract_reason_omits_the_why_line() -> None:
     section = _section(curated, "recovery verdict")
     assert not any(line.startswith("why:") for line in section["lines"])
     assert "recovery verdict: resume (safe=True)" in section["lines"]
+
+
+# --- completed side effects in the briefing (issue #2621) --------------------- #
+
+
+def test_briefing_lists_completed_ledger_actions(db: str) -> None:
+    """A completed action appears with its type, key and result reference."""
+    from continuum.actions import ActionLedger
+
+    with SQLiteStorage(db) as store:
+        ledger = ActionLedger(store, "run_1")
+        outcome = ledger.claim(
+            "create_refund",
+            {"order_id": "order_1"},
+            key="refund:order_1",
+        )
+        ledger.complete(outcome.key, result={"refund_id": "rf_1"})
+
+    code, text, err = run("--db", db, "briefing")
+    assert code == ExitCode.OK, err
+    assert "completed side effects (system-derived, from the ledger)" in text
+    line = next(
+        raw.strip()
+        for raw in text.splitlines()
+        if raw.strip().startswith("completed create_refund")
+    )
+    assert "key=refund:order_1" in line
+    assert "result=" in line
+    assert "rf_1" in line
+
+
+def test_briefing_caps_completed_actions_and_skips_inflight(db: str) -> None:
+    """Long runs show the newest cap, count the hidden ones, and omit pending."""
+    from continuum.actions import ActionLedger
+    from continuum.recovery.briefing_curation import _MAX_COMPLETED_ACTIONS
+
+    with SQLiteStorage(db) as store:
+        ledger = ActionLedger(store, "run_1")
+        for index in range(_MAX_COMPLETED_ACTIONS + 2):
+            outcome = ledger.claim("charge_card", {"i": index}, key=f"charge:{index}")
+            ledger.complete(outcome.key, external_id=f"ext-{index}")
+        ledger.claim("send_email", {"to": "a@example.com"}, key="email:1")
+
+    code, text, err = run("--db", db, "briefing")
+    assert code == ExitCode.OK, err
+    completed_lines = [
+        raw.strip() for raw in text.splitlines() if raw.strip().startswith("completed charge_card ")
+    ]
+    assert len(completed_lines) == _MAX_COMPLETED_ACTIONS
+    assert "2 earlier completed action(s) not shown" in text
+    assert "charge:11" in text
+    assert "ext-0" not in text
+    all_completed_lines = [
+        raw.strip() for raw in text.splitlines() if raw.strip().startswith("completed ")
+    ]
+    assert not any("send_email" in line for line in all_completed_lines)
+
+
+def test_completed_action_values_stay_on_one_line() -> None:
+    """Newlines and control characters in a value cannot inject extra lines."""
+    from continuum.recovery.briefing_curation import _compact_value
+
+    rendered = _compact_value("first line\nsecond line\twith tab\x00and nul")
+    assert "\n" not in rendered
+    assert "\t" not in rendered
+    assert "\x00" not in rendered
+    assert rendered == "first line second line with tab and nul"
