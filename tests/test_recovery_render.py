@@ -217,3 +217,16 @@ def test_render_trajectory_report_without_rendered_lines(
 
     monkeypatch.setattr(trajectory_report, "render_trajectory_report", empty_renderer)
     assert render_trajectory_report(report, style=style) == ""
+
+
+@pytest.mark.parametrize("style", ["cli", "tui"])
+@pytest.mark.parametrize("advisory", [None, {}])
+def test_render_prefix_trust_empty_advisory_returns_empty_string(
+    style: str, advisory: dict[str, object] | None
+) -> None:
+    assert render_prefix_trust(advisory, style=style) == ""
+
+
+def test_render_prefix_trust_validates_style_before_empty_return() -> None:
+    with pytest.raises(ValueError, match="unsupported render style"):
+        render_prefix_trust(None, style="markdown")
