@@ -13,6 +13,7 @@ import pytest
 
 from continuum.checkpoint import CheckpointManager
 from continuum.events import EventType
+from continuum.mcp import server as mcp_server
 from continuum.mcp.authz import CONFIRM_ENV_VAR, AuthorizationPolicy
 from continuum.mcp.server import ContinuumMCP, _append_projectable, build_server
 from continuum.serve.server import MAX_SIDECAR_BODY_BYTES, SidecarHTTP, SidecarServer
@@ -488,3 +489,75 @@ async def test_rewind_success_returns_the_lineage_and_carry_forward(
     assert payload["lineage_event"]
     assert "preconditions" in payload
     assert "preserved_summary" in payload
+
+
+def test_mcp_main_runs_server_and_closes_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str | None, str]] = []
+    closed = False
+
+    class _FakeServer:
+        def run(self, *, transport: str) -> None:
+            calls.append(("run", transport))
+
+    class _FakeCtx:
+        def close(self) -> None:
+            nonlocal closed
+            closed = True
+
+    def _fake_build(db: str | None) -> tuple[_FakeServer, _FakeCtx]:
+        calls.append(("db", db or ""))
+        return _FakeServer(), _FakeCtx()
+
+    monkeypatch.setattr(mcp_server, "build_server", _fake_build)
+    code = mcp_server.main(["--db", "mem.db", "--transport", "sse"])
+    assert code == 0
+    assert calls == [("db", "mem.db"), ("run", "sse")]
+    assert closed is True
+
+
+def test_mcp_main_closes_context_when_server_run_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    closed = False
+
+    class _FailingServer:
+        def run(self, *, transport: str) -> None:
+            raise RuntimeError("transport failed")
+
+    class _FakeCtx:
+        def close(self) -> None:
+            nonlocal closed
+            closed = True
+
+    monkeypatch.setattr(mcp_server, "build_server", lambda _db: (_FailingServer(), _FakeCtx()))
+    with pytest.raises(RuntimeError, match="transport failed"):
+        mcp_server.main([])
+    assert closed is True
+
+
+@pytest.mark.parametrize("missing_name", ["mcp", "mcp.server"])
+def test_mcp_main_reports_missing_mcp_dependency(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    missing_name: str,
+) -> None:
+    def _missing_mcp(_db: str | None) -> Any:
+        raise ModuleNotFoundError(f"No module named {missing_name!r}", name=missing_name)
+
+    monkeypatch.setattr(mcp_server, "build_server", _missing_mcp)
+    code = mcp_server.main([])
+    assert code == 1
+    err = capsys.readouterr().err
+    assert "optional 'mcp' dependency" in err
+    assert "pip install continuum-agent[mcp]" in err
+
+
+def test_mcp_main_reraises_unrelated_module_not_found(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _missing_other(_db: str | None) -> Any:
+        raise ModuleNotFoundError("No module named 'other_pkg'", name="other_pkg")
+
+    monkeypatch.setattr(mcp_server, "build_server", _missing_other)
+    with pytest.raises(ModuleNotFoundError, match="other_pkg"):
+        mcp_server.main([])
