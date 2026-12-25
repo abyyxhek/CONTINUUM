@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from continuum.events import Event, EventType, Origin
-from continuum.models import Run
+from continuum.models import Run, UnknownSideEffect
 from continuum.security.hashing import make_id
 from continuum.storage import SQLiteStorage
 from continuum.storage.base import CorruptedRecord
@@ -307,3 +307,100 @@ def test_storage_dir_follows_the_environment_override(
     monkeypatch.setenv("CONTINUUM_STORAGE_DIR", str(aux))
     with SQLiteStorage(":memory:") as store:
         assert store.storage_dir == aux
+
+
+def test_append_sealed_rejects_caused_by_over_32_and_bad_entries(db: str) -> None:
+    """append_sealed mirrors append_event's 32-id cap and 1-128 char bounds (#2585)."""
+    store = _seed(db)
+    try:
+        with pytest.raises(ValueError, match="caused_by must contain at most 32 ids"):
+            store.append_sealed(
+                _sealed_next(store, "run_1", {"caused_by": [f"e{i}" for i in range(33)]})
+            )
+        for bad_entry in ("", "x" * 129):
+            with pytest.raises(ValueError, match="caused_by entries must be 1-128 chars"):
+                store.append_sealed(_sealed_next(store, "run_1", {"caused_by": [bad_entry]}))
+    finally:
+        store.close()
+
+
+def test_close_tolerates_already_closed_underlying_connection(db: str) -> None:
+    """close() catches sqlite3.ProgrammingError when _connection was closed (#2585)."""
+    import sqlite3
+
+    store = SQLiteStorage(db)
+    store._connection.close()
+    try:
+        store.close()
+    except sqlite3.ProgrammingError as exc:
+        pytest.fail(f"close() raised ProgrammingError: {exc}")
+    assert store._connection is None
+
+
+def test_atomic_claim_commits_before_reraising_claim_errors(db: str) -> None:
+    """atomic_claim sets commit_on_exit for UnknownSideEffect/GrantDenied/LedgerError (#2585)."""
+    store = _seed(db)
+    try:
+        with (
+            pytest.raises(UnknownSideEffect, match="unknown effect"),
+            store.atomic_claim("run_1"),
+        ):
+            store.append_event(
+                "run_1",
+                EventType.EVIDENCE_ADDED,
+                {"evidence_id": "committed_e", "summary": "saved before raise"},
+            )
+            raise UnknownSideEffect("unknown effect")
+    finally:
+        store.close()
+
+    with SQLiteStorage(db) as reopened:
+        events = list(reopened.read_all_events("run_1"))
+    assert any(
+        isinstance(ev.payload, dict) and ev.payload.get("evidence_id") == "committed_e"
+        for ev in events
+    )
+
+
+def test_enumerate_tenant_memory_skips_unparseable_and_null_keys(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """enumerate_tenant_memory skips NULL and malformed rendered_key rows (#2585)."""
+    store = _seed(db)
+    try:
+        store._connection.execute(
+            "INSERT INTO action_index(key, run_id, action_id, status, updated_seq, "
+            "action_json, rendered_key) "
+            "VALUES ('k_bad', 'run_1', 'a', 'started', 1, '{}', 'mem:unparseable')"
+        )
+        store._connection.execute(
+            "INSERT INTO action_index(key, run_id, action_id, status, updated_seq, "
+            "action_json, rendered_key) "
+            "VALUES ('k_ok', 'run_1', 'a', 'started', 1, '{}', 'mem:store:tenant:rec:1')"
+        )
+        rows = store.enumerate_tenant_memory("tenant")
+        assert [r["rendered_key"] for r in rows] == ["mem:store:tenant:rec:1"]
+
+        class _FakeConn:
+            def execute(self, query: str, params: list[object]) -> list[dict[str, object]]:
+                return [
+                    {"run_id": "run_1", "rendered_key": None, "status": "started"},
+                    {
+                        "run_id": "run_1",
+                        "rendered_key": "mem:store:tenant:rec:2",
+                        "status": "started",
+                    },
+                ]
+
+        from contextlib import contextmanager
+
+        @contextmanager
+        def _fake_read() -> object:
+            yield _FakeConn()
+
+        monkeypatch.setattr(store, "_read", _fake_read)
+        fake_rows = store.enumerate_tenant_memory("tenant")
+        assert fake_rows
+        assert all(r["rendered_key"] == "mem:store:tenant:rec:2" for r in fake_rows)
+    finally:
+        store.close()
