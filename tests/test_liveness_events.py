@@ -11,6 +11,8 @@ import unittest.mock
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
+
 from continuum.cli.main import main
 from continuum.events import EventType
 from continuum.models import Run
@@ -595,3 +597,109 @@ def test_watch_falls_back_to_the_live_tail_when_the_archive_is_unreadable(
     with SQLiteStorage(db) as store:
         types = [e.type for e in store.read_events(run_id)]
     assert EventType.LIVENESS_SILENCE_DETECTED not in types
+
+
+def test_watch_missing_run_prints_error_and_returns_2(tmp_path: Path) -> None:
+    db = str(tmp_path / "watch_missing.db")
+    with SQLiteStorage(db):
+        pass
+
+    out, err = io.StringIO(), io.StringIO()
+    code = main(["--db", db, "watch", "missing_run"], out=out, err=err)
+    assert code == 2
+    assert "error:" in err.getvalue()
+
+
+def test_watch_invalid_max_silence_prints_error_and_returns_1(tmp_path: Path) -> None:
+    db = str(tmp_path / "watch_bad_duration.db")
+    run_id = "run_bad_duration"
+    with SQLiteStorage(db) as store:
+        store.create_run_started(Run(run_id=run_id, goal="bad duration"))
+
+    out, err = io.StringIO(), io.StringIO()
+    code = main(
+        ["--db", db, "watch", run_id, "--max-silence", "not-a-duration"],
+        out=out,
+        err=err,
+    )
+    assert code == 1
+    assert "error: --max-silence:" in err.getvalue()
+
+
+def test_watch_advisory_error_prints_liveness_error_and_returns_1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = str(tmp_path / "watch_advisory_err.db")
+    run_id = "run_advisory_err"
+    with SQLiteStorage(db) as store:
+        store.create_run_started(Run(run_id=run_id, goal="advisory err"))
+
+    def _boom(*_args: object, **_kwargs: object) -> dict[str, object]:
+        raise RuntimeError("health probe boom")
+
+    monkeypatch.setattr("continuum.recovery.health.advisory_for_storage", _boom)
+
+    out, err = io.StringIO(), io.StringIO()
+    code = main(["--db", db, "watch", run_id], out=out, err=err)
+    assert code == 1
+    assert "error: liveness check failed: health probe boom" in err.getvalue()
+
+
+def test_watch_swallows_append_liveness_event_error_and_emits_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = str(tmp_path / "watch_append_fail.db")
+    run_id = "run_append_fail"
+    old_ts = datetime.now(UTC) - timedelta(hours=3)
+    with SQLiteStorage(db) as store:
+        store.create_run_started(Run(run_id=run_id, goal="append fail"))
+        _append_timed(store, run_id, EventType.WORK_COMPLETED, {"doc": 0}, old_ts)
+
+    def _fail_append(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(SQLiteStorage, "append_event", _fail_append)
+
+    out, err = io.StringIO(), io.StringIO()
+    code = main(
+        ["--db", db, "--json", "watch", run_id, "--max-silence", "3600", "--on-breach", "exit"],
+        out=out,
+        err=err,
+    )
+    assert code == 20, err.getvalue()
+    payload = json.loads(out.getvalue())
+    assert payload["run_id"] == run_id
+    assert payload["breached"] is True
+
+
+def test_watch_breach_webhook_failure_prints_warning_to_stderr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = str(tmp_path / "watch_webhook_warn.db")
+    run_id = "run_webhook_warn"
+    old_ts = datetime.now(UTC) - timedelta(hours=3)
+    with SQLiteStorage(db) as store:
+        store.create_run_started(Run(run_id=run_id, goal="webhook warn"))
+        _append_timed(store, run_id, EventType.WORK_COMPLETED, {"doc": 0}, old_ts)
+
+    monkeypatch.setattr("continuum.recovery.notify.post_webhook", lambda *_a, **_kw: False)
+
+    out, err = io.StringIO(), io.StringIO()
+    code = main(
+        [
+            "--db",
+            db,
+            "watch",
+            run_id,
+            "--max-silence",
+            "3600",
+            "--on-breach",
+            "webhook",
+            "--webhook-url",
+            "http://127.0.0.1:1/hook",
+        ],
+        out=out,
+        err=err,
+    )
+    assert code == 20
+    assert "warning: webhook delivery failed" in err.getvalue()
