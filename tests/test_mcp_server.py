@@ -23,7 +23,8 @@ from typing import Any
 
 import pytest
 
-from continuum.actions.ledger import ActionLedger
+from continuum.actions.ledger import ActionLedger, LedgerError
+from continuum.budgets import BudgetConfigError
 from continuum.checkpoint import CheckpointManager
 from continuum.environment import StaticProvider, capture
 from continuum.events import EventType
@@ -3366,3 +3367,52 @@ async def test_confirming_high_risk_action_returns_immediate_review(
         assert request.payload["immediate"] is True
         assert request.payload["parked"] is False
         assert not any(event.type is EventType.REVIEW_CONFIRMED for event in events)
+
+
+@pytest.mark.asyncio
+async def test_intercept_action_budget_config_error_returns_refusal_payload(
+    server_ctx: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server, _ = server_ctx
+    await seed_run(server)
+
+    def _broken_budgets(_path: Path) -> dict[str, Any]:
+        raise BudgetConfigError("malformed budget registry")
+
+    monkeypatch.setattr("continuum.budgets.load_budgets", _broken_budgets)
+
+    payload = await call(
+        server,
+        "continuum_intercept_action",
+        run_id="run_1",
+        action_type="invoice.send",
+        arguments={"id": 1},
+    )
+    assert payload == {
+        "run_id": "run_1",
+        "action_type": "invoice.send",
+        "proceed": False,
+        "reason": "retry budget registry invalid: malformed budget registry",
+    }
+
+
+@pytest.mark.asyncio
+async def test_intercept_action_ledger_error_raises_tool_error(
+    server_ctx: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    server, _ = server_ctx
+    await seed_run(server)
+
+    def _refuse_claim(*_args: Any, **_kwargs: Any) -> Any:
+        raise LedgerError("ledger refused claim")
+
+    monkeypatch.setattr(ActionLedger, "claim", _refuse_claim)
+
+    with pytest.raises(ToolError, match="ledger refused claim"):
+        await server.call_tool(
+            "continuum_intercept_action",
+            {"run_id": "run_1", "action_type": "invoice.send", "arguments": {"id": 1}},
+            context=_ctx(TEST_CLIENT),
+        )
