@@ -106,3 +106,20 @@ def test_reconcile_batch_survives_a_telemetry_failure(
     assert len(results) == 1
     assert results[0].status is ActionStatus.COMPLETED
     assert "could not record batch approval telemetry" in caplog.text
+
+
+def test_reconcile_survives_a_dwell_measurement_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A failing open_dwell_seconds call warns; single-item reconcile still lands."""
+    _store, ledger, key = _parked_ledger(tmp_path)
+
+    def _boom(*args: Any, **kwargs: Any) -> float:
+        raise RuntimeError("dwell probe down")
+
+    monkeypatch.setattr("continuum.recovery.fatigue.open_dwell_seconds", _boom)
+    with caplog.at_level(logging.WARNING):
+        result = ledger.reconcile(key, occurred=True, reviewer="alice", record_telemetry=True)
+
+    assert result.status is ActionStatus.COMPLETED
+    assert "could not measure dwell seconds for review settlement" in caplog.text
