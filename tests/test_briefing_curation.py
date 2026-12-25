@@ -55,7 +55,11 @@ def run(*argv: str) -> tuple[int, str, str]:
 
 
 @pytest.fixture
-def db(tmp_path: Path) -> str:
+def db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    monkeypatch.chdir(tmp_path)
+    resume = tmp_path / ".continuum" / "resume.json"
+    resume.parent.mkdir()
+    resume.write_text(json.dumps({"run_id": "run_1"}), encoding="utf-8")
     path = str(tmp_path / "brief.db")
     with SQLiteStorage(path) as store:
         store.create_run(Run(run_id="run_1", goal="Long task"))
@@ -149,8 +153,12 @@ def test_repeated_renders_are_byte_identical(db: str) -> None:
             {"summary": {"plan_stack": ["p1", "p2"], "open_questions": ["q1"]}},
             source=Origin.EXTERNAL_AGENT,
         )
-    _, first, _ = run("--db", db, "briefing")
-    _, second, _ = run("--db", db, "briefing")
+    first_code, first, first_err = run("--db", db, "briefing")
+    second_code, second, second_err = run("--db", db, "briefing")
+    assert first_code == ExitCode.OK, first_err
+    assert second_code == ExitCode.OK, second_err
+    assert "CONTINUUM active run: run_1" in first
+    assert "Interrupted run run_1" in first
     assert first == second
 
 
