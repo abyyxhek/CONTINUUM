@@ -59,6 +59,16 @@ class TestEnsureLangGraph:
         with pytest.raises(ImportError, match="pip install continuum-agent"):
             lg._ensure_langgraph()
 
+    def test_ensure_langgraph_raises_when_monkeypatched_unavailable(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """_ensure_langgraph raises ImportError naming continuum-agent[langgraph]."""
+        import continuum.adapters.langgraph as lg
+
+        monkeypatch.setattr(lg, "langgraph_available", False)
+        with pytest.raises(ImportError, match=r"continuum-agent\[langgraph\]"):
+            lg._ensure_langgraph()
+
 
 class TestExtractRunId:
     def test_extracts_from_kwargs_run_id(self) -> None:
