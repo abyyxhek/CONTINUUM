@@ -640,6 +640,24 @@ def test_the_handshake_command_follows_resolution() -> None:
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.parametrize(
+    "entry",
+    [
+        pytest.param(["server"], id="non-object-entry"),
+        pytest.param({"env": ["client"]}, id="non-object-env"),
+        pytest.param({"env": {"CONTINUUM_MCP_MUTATING_CLIENTS": " \t "}}, id="blank-alias"),
+        pytest.param({"env": {"CONTINUUM_MCP_MUTATING_CLIENTS": 42}}, id="non-string-alias"),
+    ],
+)
+def test_baked_client_ignores_malformed_registrations(entry: object) -> None:
+    assert doctor._baked_client(entry) is None
+
+
+def test_blank_alias_still_allows_the_primary_client_name() -> None:
+    env = {"CONTINUUM_MCP_MUTATING_CLIENTS": " ", "CONTINUUM_MCP_ALLOW": " cursor "}
+    assert doctor._baked_client({"env": env}) == "cursor"
+
+
 def _isolated_home(monkeypatch: Any, tmp_path: Path) -> Path:
     """Point ``~`` at an empty directory so only the cwd can hold a registration.
 
