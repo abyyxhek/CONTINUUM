@@ -7,6 +7,7 @@ mapped to status codes - proven here against a live server thread.
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import socket
@@ -702,3 +703,38 @@ def test_chunk_data_past_the_bound_is_413(server, monkeypatch: pytest.MonkeyPatc
     )
     assert status == 413
     assert b"too large to drain" in raw
+
+
+def test_environment_returns_none_when_no_versions_extracted() -> None:
+    """_environment returns None when _env_versions extracts nothing (#2586)."""
+    assert serve_module._environment("run_1", object()) is None
+
+
+def test_get_unknown_path_returns_404_json(server) -> None:
+    """GET on an unknown path returns 404 JSON with code=not_found (#2586)."""
+    host, port = server.rsplit(":", 1)
+    conn = http.client.HTTPConnection(host, int(port), timeout=5)
+    try:
+        conn.request("GET", "/no-such-route")
+        resp = conn.getresponse()
+        raw = resp.read()
+    finally:
+        conn.close()
+    assert resp.status == 404
+    payload = json.loads(raw)
+    assert payload["code"] == "not_found"
+    assert "/no-such-route" in payload["error"]
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"run_id": "r_neg_1", "completed": -1},
+        {"run_id": "r_neg_2", "completed": 0, "failed": -1},
+    ],
+)
+def test_record_progress_rejects_negative_counters(server, params: dict[str, object]) -> None:
+    """Negative completed or failed counters return 400 BadParams (#2586)."""
+    status, body = post(server, "record_progress", params, token=TOKEN)
+    assert status == 400
+    assert "non-negative" in str(body["error"])
