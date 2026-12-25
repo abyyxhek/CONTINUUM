@@ -13,11 +13,15 @@ from continuum.cli import ExitCode, main
 from continuum.events import EventType
 from continuum.interchange.evidence import (
     Checkpoint,
+    EvidenceManifest,
     EvidencePrimitive,
     Observation,
     Relation,
     Transition,
+    export_bundle,
     export_evidence,
+    export_manifest,
+    verify_bundle,
     verify_export,
 )
 from continuum.models import ConstraintPinned, Origin, Run
@@ -706,3 +710,50 @@ def test_verify_export_treats_unhashable_signature_inputs_as_broken() -> None:
     with pytest.raises(TypeError):
         stable_hash(tampered[2]["signature_inputs"])
     assert verify_export(tampered) is False
+
+
+def test_export_manifest_publishes_count_and_head() -> None:
+    """The manifest states the stream's length and head hash (issue #2083)."""
+    with SQLiteStorage(":memory:") as store:
+        _make_run(store)
+        primitives = export_evidence(store, "run_1")
+        manifest = export_manifest(store, "run_1")
+    assert isinstance(manifest, EvidenceManifest)
+    assert manifest.run_id == "run_1"
+    assert manifest.count == len(primitives)
+    assert manifest.head_hash == primitives[-1].content_hash
+
+
+def test_verify_bundle_detects_a_dropped_tail() -> None:
+    """A bundle with trailing primitives dropped must not verify (issue #2083)."""
+    with SQLiteStorage(":memory:") as store:
+        _make_run(store)
+        bundle = export_bundle(store, "run_1")
+    assert verify_bundle(bundle) is True
+    truncated = {**bundle, "primitives": bundle["primitives"][:-1]}
+    assert verify_bundle(truncated) is False
+
+
+def test_verify_bundle_rejects_identity_and_manifest_tampering() -> None:
+    """Rewritten run id, null head and malformed manifests are refused (#2083)."""
+    with SQLiteStorage(":memory:") as store:
+        _make_run(store)
+        bundle = export_bundle(store, "run_1")
+    renamed = {**bundle, "manifest": {**bundle["manifest"], "run_id": "other_run"}}
+    assert verify_bundle(renamed) is False
+    null_head = {**bundle, "manifest": {**bundle["manifest"], "head_hash": None}}
+    assert verify_bundle(null_head) is False
+    bad_head = {**bundle, "manifest": {**bundle["manifest"], "head_hash": "0" * 64}}
+    assert verify_bundle(bad_head) is False
+    assert verify_bundle({**bundle, "manifest": None}) is False
+    assert verify_bundle({"manifest": "not a manifest", "primitives": []}) is False
+    assert verify_bundle("not a bundle") is False
+
+
+def test_verify_bundle_accepts_a_manifest_model_instance() -> None:
+    """A caller holding the manifest model can pass it directly (issue #2083)."""
+    with SQLiteStorage(":memory:") as store:
+        _make_run(store)
+        bundle = export_bundle(store, "run_1")
+    manifest = EvidenceManifest.model_validate(bundle["manifest"])
+    assert verify_bundle({"manifest": manifest, "primitives": bundle["primitives"]}) is True

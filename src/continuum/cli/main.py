@@ -5405,8 +5405,10 @@ def cmd_export_evidence(args: argparse.Namespace, storage: Storage, out: Any, er
     """Export a run's evidence as content-addressed JSON lines (issue #395).
 
     Pure read, zero new dependencies. Each line is a primitive with
-    content_hash and prev_hash so a receiver can detect truncation or
-    tampering by recomputing the chain exactly as verify() does.
+    content_hash and prev_hash so a receiver can detect tampering by
+    recomputing the chain exactly as verify() does. (Truncation of the
+    tail is not detectable from the primitives alone; use export_bundle
+    and verify_bundle for that.)
     """
     from continuum.interchange.evidence import export_evidence
 

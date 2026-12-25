@@ -719,6 +719,32 @@ class ActionLedger:
         head = self.storage.last_sequence(self.run_id)
         if self._folded_cache is not None and not refresh and head == self._cache_head:
             return self._folded_cache
+        # The fold only changes when an action event is appended. A non-action
+        # event (tool call, decision, checkpoint annotation, ...) advances the
+        # log head but leaves the fold untouched, so a cache built over the
+        # earlier prefix stays correct and need not be rebuilt (issue #2023).
+        # Only a contiguous live tail is trusted: a gap means compaction moved
+        # part of the delta into the archive, so the cache is rebuilt.
+        if self._folded_cache is not None and not refresh:
+            try:
+                tail = list(self.storage.read_events(self.run_id, after_sequence=self._cache_head))
+            except Exception:
+                tail = None
+            if tail is not None:
+                expected = self._cache_head + 1
+                contiguous = True
+                for ev in tail:
+                    if ev.sequence != expected:
+                        contiguous = False
+                        break
+                    expected += 1
+                if (
+                    contiguous
+                    and expected - 1 == head
+                    and not any(ev.type in _ACTION_EVENT_TYPES for ev in tail)
+                ):
+                    self._cache_head = head
+                    return self._folded_cache
         self._folded_cache = fold_action_events(self._merged_events())
         self._cache_head = head
         return self._folded_cache

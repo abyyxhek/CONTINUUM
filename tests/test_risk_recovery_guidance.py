@@ -394,6 +394,48 @@ def test_meltdown_locates_the_anchor_via_recorded_sequence() -> None:
     assert fact == "z_fetch"
 
 
+def test_meltdown_never_names_a_step_recorded_after_the_cascade() -> None:
+    # ``a_fetch_after`` sorts before ``z_cascade`` in the stored plan but was
+    # recorded after it, so it must not beat the true pre-cascade anchor
+    # (issue #2021).
+    state = _state(
+        _step(
+            "a_fetch_after",
+            "fetch new data",
+            PlanStepStatus.VERIFIED,
+            evidence=["e1"],
+            source_sequence=200,
+        ),
+        _step(
+            "m_fetch_before",
+            "load customer rows",
+            PlanStepStatus.VERIFIED,
+            evidence=["e2"],
+            source_sequence=50,
+        ),
+        _step("z_cascade", "fan out the writes", PlanStepStatus.IN_PROGRESS, source_sequence=100),
+    )
+    assert locate_last_fact_gathering_step(state, trigger_step_id="z_cascade") == "m_fetch_before"
+
+
+def test_meltdown_matches_fact_gathering_words_in_snake_case_step_ids() -> None:
+    # A step id naming its fact-gathering work must be legible to the regex;
+    # the description alone carries no fact-gathering word (issue #2022).
+    state = _state(
+        _step(
+            "fetch_user_profile",
+            "load customer rows",
+            PlanStepStatus.VERIFIED,
+            evidence=["e"],
+            source_sequence=50,
+        ),
+        _step("z_cascade", "fan out the writes", PlanStepStatus.IN_PROGRESS, source_sequence=100),
+    )
+    assert (
+        locate_last_fact_gathering_step(state, trigger_step_id="z_cascade") == "fetch_user_profile"
+    )
+
+
 def test_meltdown_never_admits_an_unverified_fact_step() -> None:
     # A fact-gathering step that is still in progress is not the last
     # *verified* one, even when it already carries evidence. Nothing honest
