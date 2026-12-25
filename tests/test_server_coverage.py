@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import io
 import json
+import sys
 from collections.abc import Iterator
 from typing import Any
 
@@ -561,3 +562,161 @@ def test_mcp_main_reraises_unrelated_module_not_found(
     monkeypatch.setattr(mcp_server, "build_server", _missing_other)
     with pytest.raises(ModuleNotFoundError, match="other_pkg"):
         mcp_server.main([])
+
+
+# ``continuum_amend`` arms behind the amendment engine import (issue #2433)
+# --------------------------------------------------------------------------- #
+
+
+class _StubAmendRefusalError(Exception):
+    """Stands in for ``continuum.recovery.amend.AmendRefusalError``."""
+
+
+@pytest.fixture
+def amend_engine(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """Install a stand-in ``continuum.recovery.amend`` and record how it is called."""
+    import enum
+    import types
+    from types import SimpleNamespace
+
+    calls: dict[str, Any] = {"refuse": None}
+
+    class _Operation(enum.StrEnum):
+        REMOVE = "remove"
+        INSERT = "insert"
+        MODIFY = "modify"
+
+    def amend_run(storage: Any, run_id: str, **kwargs: Any) -> Any:
+        calls["kwargs"] = kwargs
+        if calls["refuse"] is not None:
+            raise _StubAmendRefusalError(calls["refuse"])
+        return SimpleNamespace(anchor=7, amended_event_id="ev_new")
+
+    module = types.ModuleType("continuum.recovery.amend")
+    module.AmendOperation = _Operation  # type: ignore[attr-defined]
+    module.AmendRefusalError = _StubAmendRefusalError  # type: ignore[attr-defined]
+    module.amend_run = amend_run  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "continuum.recovery.amend", module)
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_amend_reports_the_engine_result_and_passes_a_human_source(
+    server_ctx: tuple[Any, Any], amend_engine: dict[str, Any]
+) -> None:
+    """A successful amendment reports the anchor and the new event id (#2433)."""
+    from continuum.events import Origin
+
+    server, _ = server_ctx
+    await _seed_run(server)
+    payload = await _call(
+        server,
+        "continuum_amend",
+        run_id="run_1",
+        operation="remove",
+        target_event_id="ev_1",
+        reason="drop it",
+        carry_forward=["p1"],
+    )
+
+    assert payload == {
+        "run_id": "run_1",
+        "operation": "remove",
+        "target_event_id": "ev_1",
+        "amended": True,
+        "anchor": 7,
+        "amended_event_id": "ev_new",
+    }
+    kwargs = amend_engine["kwargs"]
+    assert kwargs["operation"].value == "remove"
+    assert kwargs["event_id"] == "ev_1"
+    assert kwargs["reason"] == "drop it"
+    assert kwargs["carry_forward"] == ["p1"]
+    assert kwargs["source"] is Origin.HUMAN
+    assert kwargs["event_type"] is None
+    assert kwargs["payload"] is None
+
+
+@pytest.mark.asyncio
+async def test_amend_uses_the_replacement_payload_when_it_is_a_dict(
+    server_ctx: tuple[Any, Any], amend_engine: dict[str, Any]
+) -> None:
+    """``replacement.payload`` is the payload; ``replacement.type`` is the event type (#2433)."""
+    server, _ = server_ctx
+    await _seed_run(server)
+    await _call(
+        server,
+        "continuum_amend",
+        run_id="run_1",
+        operation="modify",
+        target_event_id="ev_1",
+        replacement={"type": "task_updated", "payload": {"completed": 5}},
+    )
+
+    assert amend_engine["kwargs"]["event_type"] == "task_updated"
+    assert amend_engine["kwargs"]["payload"] == {"completed": 5}
+
+
+@pytest.mark.asyncio
+async def test_amend_uses_the_whole_replacement_when_its_payload_is_not_a_dict(
+    server_ctx: tuple[Any, Any], amend_engine: dict[str, Any]
+) -> None:
+    """Without a dict ``payload`` the whole replacement is the payload (#2433)."""
+    server, _ = server_ctx
+    await _seed_run(server)
+    replacement = {"type": "task_updated", "payload": "not-a-dict"}
+    await _call(
+        server,
+        "continuum_amend",
+        run_id="run_1",
+        operation="insert",
+        replacement=replacement,
+    )
+
+    assert amend_engine["kwargs"]["event_type"] == "task_updated"
+    assert amend_engine["kwargs"]["payload"] == replacement
+
+
+@pytest.mark.asyncio
+async def test_amend_reports_a_refusal_from_the_engine(
+    server_ctx: tuple[Any, Any], amend_engine: dict[str, Any]
+) -> None:
+    """An ``AmendRefusalError`` becomes a structured, unamended refusal (#2433)."""
+    amend_engine["refuse"] = "preconditions are unaccounted"
+    server, _ = server_ctx
+    await _seed_run(server)
+    payload = await _call(
+        server,
+        "continuum_amend",
+        run_id="run_1",
+        operation="remove",
+        target_event_id="ev_1",
+    )
+
+    assert payload == {
+        "run_id": "run_1",
+        "operation": "remove",
+        "target_event_id": "ev_1",
+        "amended": False,
+        "refused": True,
+        "error": "preconditions are unaccounted",
+    }
+
+
+@pytest.mark.asyncio
+async def test_amend_refuses_an_unknown_operation(
+    server_ctx: tuple[Any, Any], amend_engine: dict[str, Any]
+) -> None:
+    """An operation other than remove, insert or modify raises before the engine runs (#2433)."""
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    server, _ = server_ctx
+    await _seed_run(server)
+    with pytest.raises(ToolError, match="invalid amendment operation 'explode'"):
+        await server.call_tool(
+            "continuum_amend",
+            {"run_id": "run_1", "operation": "explode", "target_event_id": "ev_1"},
+            context=_ctx(TEST_CLIENT),
+        )
+
+    assert "kwargs" not in amend_engine
