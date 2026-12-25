@@ -312,3 +312,12 @@ def test_remove_drops_the_hooks_key_when_nothing_is_left(tmp_path: Path) -> None
     install_claude_code_hook(settings, "continuum observe", kind="observe")
     assert remove_claude_code_hook(settings) is True
     assert "hooks" not in json.loads(settings.read_text(encoding="utf-8"))
+
+
+def test_is_legacy_precompact_hook_rejects_non_string_and_unbalanced_command() -> None:
+    """Non-string commands and malformed shell quotes return False (#2582)."""
+    from continuum.clienthooks import _is_legacy_precompact_hook
+
+    assert _is_legacy_precompact_hook({"command": 123}) is False
+    unbalanced = 'continuum resume --json > "precompact-resume.json'
+    assert _is_legacy_precompact_hook({"command": unbalanced}) is False
