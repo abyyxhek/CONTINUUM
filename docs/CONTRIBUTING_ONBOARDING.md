@@ -33,7 +33,7 @@ wholesale via `pytest.importorskip`.
 
 - Recommended: install the [pre-commit hooks](../CONTRIBUTING.md#pre-commit-hooks-optional-but-recommended) before committing.
 - Run all tests: `uv run pytest` or `pytest -q`. Expect `~4,100 passed, ~0 skipped`
-  on main at this writing (`~6118` collected).
+  on main at this writing (`~6251` collected).
   <!-- generated via: pytest --collect-only -q; pytest -q -->
   Skips are environmental (Postgres without `CONTINUUM_TEST_POSTGRES_DSN`, adapter tests without `langgraph` or `openai-agents`).
 - Run the full suite in parallel (the fast path, and the command CI runs):
