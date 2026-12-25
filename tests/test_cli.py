@@ -2154,3 +2154,49 @@ def test_provenance_text_skips_non_numeric_compacted_events_in_summary(db: str) 
     code, out, err = run("--db", db, "provenance", "run_1")
     assert code == ExitCode.OK, err
     assert "context compacted: 2 compaction(s), 4 pre-compaction event(s) summarised" in out
+
+
+# --- cmd_replay plan and active-run validation arms (#2577) ----------------- #
+
+
+def test_replay_rejects_both_plan_and_from_resume(db: str, tmp_path: Path) -> None:
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text("{}", encoding="utf-8")
+    code, out, err = run("--db", db, "replay", "run_1", "--plan", str(plan_file), "--from-resume")
+    assert code == ExitCode.ERROR
+    assert out == ""
+    assert "pass either --plan or --from-resume, not both" in err
+
+
+def test_replay_from_resume_resolves_active_run_and_requires_run_id_when_none(
+    db: str, tmp_path: Path
+) -> None:
+    code, out, err = run("--db", db, "--json", "replay", "--from-resume", "--env", "dataset=v3")
+    assert code == ExitCode.OK, err
+    payload = json.loads(out)
+    assert payload["run_id"] == "run_1"
+    assert payload["simulated"] is True
+
+    empty_db = str(tmp_path / "empty.db")
+    with SQLiteStorage(empty_db):
+        pass
+    code_empty, _, err_empty = run("--db", empty_db, "replay", "--from-resume")
+    assert code_empty == ExitCode.ERROR
+    assert "replay requires a run_id (positional or --run-id)" in err_empty
+
+    code_plain, _, err_plain = run("--db", db, "replay")
+    assert code_plain == ExitCode.ERROR
+    assert "replay requires a run_id (positional or --run-id)" in err_plain
+
+
+def test_replay_invalid_or_missing_plan_returns_error(db: str, tmp_path: Path) -> None:
+    missing_plan = tmp_path / "missing_plan.json"
+    code_missing, _, err_missing = run("--db", db, "replay", "run_1", "--plan", str(missing_plan))
+    assert code_missing == ExitCode.ERROR
+    assert "repair plan file not found" in err_missing
+
+    bad_plan = tmp_path / "bad_plan.json"
+    bad_plan.write_text("{not valid json", encoding="utf-8")
+    code_bad, _, err_bad = run("--db", db, "replay", "run_1", "--plan", str(bad_plan))
+    assert code_bad == ExitCode.ERROR
+    assert "is not valid JSON" in err_bad
