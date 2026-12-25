@@ -611,6 +611,14 @@ def test_resolve_embedder_reports_an_unresolvable_module() -> None:
         _resolve_embedder("nonexistent.mod:fn")
 
 
+@pytest.mark.parametrize("spec", ["math:missing_embedder", "math.missing_embedder"])
+def test_resolve_embedder_reports_missing_attribute(spec: str) -> None:
+    with pytest.raises(ValueError, match="cannot resolve embedder") as exc:
+        _resolve_embedder(spec)
+    assert spec in str(exc.value)
+    assert isinstance(exc.value.__cause__, AttributeError)
+
+
 def test_resolve_embedder_rejects_a_resolved_non_callable() -> None:
     with pytest.raises(ValueError, match="is not callable"):
         _resolve_embedder("math:pi")
