@@ -1,3 +1,5 @@
+import pytest
+
 from continuum.benchmark.controlled_failures import SCENARIOS, by_name
 from continuum.models import RecoveryMode
 
@@ -62,3 +64,8 @@ def test_uncertain_side_effect_scenarios_agree() -> None:
         by_name("external_side_effect").expected,
     }
     assert uncertain == {"REQUEST_HUMAN"}
+
+
+def test_by_name_unknown_scenario_raises_keyerror() -> None:
+    with pytest.raises(KeyError, match="not_a_scenario"):
+        by_name("not_a_scenario")
