@@ -26,10 +26,16 @@ from pathlib import Path
 import pytest
 
 from continuum.events import EventType
-from continuum.models import Origin
+from continuum.models import Origin, PlanStep
 from continuum.recovery.risk import (
     DEFAULT_RISK_BATCH_LIMIT,
     MAX_RISK_RECORD_BYTES,
+    NotAnObjectRecord,
+    OversizedRecord,
+    _ancestors,
+    _decode_record,
+    _validated_risk_payload,
+    ingest_risk,
     ingest_risk_stream,
 )
 from continuum.serve import server as serve_module
@@ -725,3 +731,59 @@ def test_cli_a_run_with_a_stream_imported_is_still_projectable(cli_db: str, tmp_
 
     with SQLiteStorage(cli_db) as store:
         assert project("r1", store.read_events("r1")).run_id == "r1"
+
+
+def test_ancestors_skips_dangling_depends_on_id() -> None:
+    """Missing depends_on ids are skipped without raising KeyError (#2526)."""
+    plan_by_id = {
+        "step_a": PlanStep(
+            step_id="step_a",
+            description="A",
+            depends_on=["missing_step", "step_b"],
+        ),
+        "step_b": PlanStep(step_id="step_b", description="B", depends_on=["step_c"]),
+        "step_c": PlanStep(step_id="step_c", description="C"),
+    }
+    assert _ancestors(plan_by_id, "step_a") == {"missing_step", "step_b", "step_c"}
+
+
+def test_non_mapping_risk_payload_raises_type_error_and_fails_open(
+    store: SQLiteStorage,
+) -> None:
+    """Non-mapping payloads raise TypeError in _validated_risk_payload and return False (#2526)."""
+    run_id = _run(store)
+    with pytest.raises(TypeError, match="risk payload must be a JSON object, got list"):
+        _validated_risk_payload(["not", "a", "mapping"])
+
+    assert ingest_risk(store, run_id, ["not", "a", "mapping"]) is False  # type: ignore[arg-type]
+    assert risk_events(store, run_id) == []
+
+
+def test_oversized_string_record_is_refused_and_dropped(store: SQLiteStorage) -> None:
+    """A string longer than MAX_RISK_RECORD_BYTES raises OversizedRecord (#2526)."""
+    run_id = _run(store)
+    oversized = "x" * (MAX_RISK_RECORD_BYTES + 1)
+
+    with pytest.raises(OversizedRecord, match=f"characters exceeds {MAX_RISK_RECORD_BYTES}"):
+        _decode_record(oversized)
+
+    summary = ingest_risk_stream(store, run_id, [oversized, json.dumps(GOOD)])
+    assert summary["accepted"] == 1
+    assert summary["dropped"] == 1
+    assert summary["dropped_by_reason"] == {"oversized_record": 1}
+
+
+@pytest.mark.parametrize("bad_record", [123, None])
+def test_non_string_non_bytes_non_mapping_record_is_refused_and_dropped(
+    store: SQLiteStorage,
+    bad_record: object,
+) -> None:
+    """Non-object, non-bytes, non-str records raise NotAnObjectRecord (#2526)."""
+    run_id = _run(store)
+    with pytest.raises(NotAnObjectRecord, match="expected an object, a JSON line, or bytes"):
+        _decode_record(bad_record)
+
+    summary = ingest_risk_stream(store, run_id, [bad_record, json.dumps(GOOD)])
+    assert summary["accepted"] == 1
+    assert summary["dropped"] == 1
+    assert summary["dropped_by_reason"] == {"not_an_object": 1}
