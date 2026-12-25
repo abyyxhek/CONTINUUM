@@ -14,7 +14,11 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 from continuum.actions import idempotency as idemp_mod
-from continuum.actions.idempotency import _canonical_leaf_tokens, _resolve_via_ledger
+from continuum.actions.idempotency import (
+    _authz_superset_derives,
+    _canonical_leaf_tokens,
+    _resolve_via_ledger,
+)
 from continuum.models import ActionStatus
 from continuum.security.hashing import stable_hash
 
@@ -242,3 +246,18 @@ def test_empty_canonical_tokens_return_none(monkeypatch) -> None:
     )
 
     assert result is None
+
+
+def test_authz_superset_derives_rejects_extra_token_with_missing_stem() -> None:
+    """An extra token whose stem is not in the subset cannot be derived (#2580)."""
+    assert (
+        _authz_superset_derives(frozenset({"invoice"}), frozenset({"invoice", "customer"})) is False
+    )
+
+
+def test_authz_superset_derives_rejects_extra_token_with_unknown_suffix() -> None:
+    """An extra token with a matching stem but unknown suffix cannot be derived (#2580)."""
+    assert (
+        _authz_superset_derives(frozenset({"invoice"}), frozenset({"invoice", "invoice.xyz"}))
+        is False
+    )
