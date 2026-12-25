@@ -2200,3 +2200,89 @@ def test_replay_invalid_or_missing_plan_returns_error(db: str, tmp_path: Path) -
     code_bad, _, err_bad = run("--db", db, "replay", "run_1", "--plan", str(bad_plan))
     assert code_bad == ExitCode.ERROR
     assert "is not valid JSON" in err_bad
+
+
+def test_attest_refuses_empty_run_and_missing_key(
+    db: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """cmd_attest refuses a run with no events and a call with no signing key (#2529)."""
+    empty_db = str(tmp_path / "empty_attest.db")
+    with SQLiteStorage(empty_db) as store:
+        store.create_run(Run(run_id="run_empty", goal="No events yet"))
+
+    code_empty, _, err_empty = run("--db", empty_db, "attest", "run_empty")
+    assert code_empty == ExitCode.ERROR
+    assert "has no events to attest" in err_empty
+
+    monkeypatch.delenv("CONTINUUM_SIGNER_KEY", raising=False)
+    code_nokey, _, err_nokey = run("--db", db, "attest", "run_1")
+    assert code_nokey == ExitCode.ERROR
+    assert "no signing key" in err_nokey
+
+
+def test_attest_refuses_incomplete_chain_without_head_hash() -> None:
+    """cmd_attest raises ValueError if the head event lacks a hash (#2529)."""
+    import argparse
+    from types import SimpleNamespace
+
+    from continuum.cli.main import cmd_attest
+
+    class _FakeStore:
+        def get_run(self, run_id: str) -> Run:
+            return Run(run_id=run_id, goal="Broken chain")
+
+        def read_events(self, _run_id: str) -> list[object]:
+            return [SimpleNamespace(sequence=1, hash=None)]
+
+    args = argparse.Namespace(run_id="run_broken", key=None)
+    with pytest.raises(ValueError, match="head event has no hash; the chain is incomplete"):
+        cmd_attest(args, _FakeStore(), io.StringIO(), io.StringIO())  # type: ignore[arg-type]
+
+
+def test_attest_spiffe_error_and_success_with_stdout_json(
+    db: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """cmd_attest reports SPIFFE errors and writes attestation JSON to stdout (#2529)."""
+    from continuum.security import workload_identity as wi_mod
+    from continuum.security.attestation import generate_keypair
+
+    priv_pem, _ = generate_keypair()
+    key_file = tmp_path / "signer.pem"
+    key_file.write_text(priv_pem, encoding="utf-8")
+
+    monkeypatch.delenv("SPIFFE_ENDPOINT_SOCKET", raising=False)
+    code_err, _, err = run(
+        "--db",
+        db,
+        "attest",
+        "run_1",
+        "--key",
+        str(key_file),
+        "--spiffe",
+    )
+    assert code_err == ExitCode.ERROR
+    assert "cannot acquire workload identity" in err
+
+    monkeypatch.setattr(
+        wi_mod,
+        "resolve_workload_provider",
+        lambda _name: wi_mod.FakeWorkloadIdentityProvider("spiffe://example.org/ns/prod/sa/worker"),
+    )
+    code_ok, out, err_ok = run(
+        "--db",
+        db,
+        "attest",
+        "run_1",
+        "--key",
+        str(key_file),
+        "--spiffe",
+    )
+    assert code_ok == ExitCode.OK, err_ok
+    doc = json.loads(out)
+    assert doc["run_id"] == "run_1"
+    assert doc["trusted_through_seq"] > 0
+    assert doc["workload_identity"]["spiffe_id"] == "spiffe://example.org/ns/prod/sa/worker"
