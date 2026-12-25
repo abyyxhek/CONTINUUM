@@ -218,6 +218,23 @@ def test_verify_export_rejects_tampered_readable_fields() -> None:
         assert verify_export(tampered) is False
 
 
+@pytest.mark.parametrize("kind", ["relation", "checkpoint"])
+def test_verify_export_rejects_non_mapping_event_payload(kind: str) -> None:
+    with SQLiteStorage(":memory:") as store:
+        _make_run(store)
+        primitives = export_evidence(store, "run_1")
+
+    # End the chain at this event so a later prev_hash cannot cause the rejection.
+    index = next(i for i, p in enumerate(primitives) if p.kind == kind)
+    prefix = [p.model_dump() for p in primitives[: index + 1]]
+    assert verify_export(prefix) is True
+
+    event = prefix[-1]
+    event["payload"] = event["signature_inputs"]["payload"] = []
+    event["content_hash"] = stable_hash(event["signature_inputs"])
+    assert verify_export(prefix) is False
+
+
 def test_verify_export_event_checkpoint_integrity_hash_limitation() -> None:
     # The event-backed checkpoint primitive's integrity_hash mirrors the
     # checkpoint record the exporter looked up, and the event's signature
@@ -255,6 +272,16 @@ def test_verify_export_checkpoint_record_primitive() -> None:
     ).sealed()
     prim = EvidencePrimitive.for_checkpoint(cp, sequence=1, prev_hash=None)
     assert verify_export([prim]) is True
+
+    for field, value in (
+        ("kind", "transition"),
+        ("run_id", "other_run"),
+        ("event_id", "other_event"),
+        ("event_type", "RUN_STARTED"),
+    ):
+        record = prim.model_dump()
+        record[field] = value
+        assert verify_export([record]) is False, field
 
     # Tamper checkpoint_id
     tampered = [prim.model_dump()]
