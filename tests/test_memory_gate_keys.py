@@ -76,6 +76,23 @@ def test_derive_memory_key_strips_whitespace() -> None:
     assert rendered == clean
 
 
+def test_derive_memory_key_refuses_a_template_that_renders_no_memory_prefix() -> None:
+    """A key without the `mem:` prefix is not a memory key, whatever the values.
+
+    The helper is the convenience wrapper the docs point at, so a template
+    missing the prefix must fail loudly here instead of handing back a key the
+    ledger would scope to one run.
+    """
+    with pytest.raises(GateConfigError) as refused:
+        derive_memory_key(
+            {"store_id": "pgvector_main", "tenant": "acme", "record_key": "rec-42"},
+            template="{store_id}:{tenant}:{record_key}",
+        )
+
+    assert MEMORY_KEY_PREFIX in str(refused.value)
+    assert "pgvector_main:acme:rec-42" in str(refused.value)
+
+
 def test_render_key_for_memory_template() -> None:
     rendered = render_key(
         "mem:{store_id}:{tenant}:{record_key}",
