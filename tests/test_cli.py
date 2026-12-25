@@ -24,7 +24,7 @@ from continuum.checkpoint import CheckpointManager
 from continuum.cli import ExitCode, main
 from continuum.cli.exitcodes import exit_code_for
 from continuum.environment import StaticProvider, capture
-from continuum.events import Event, EventType
+from continuum.events import Event, EventType, IntegrityReport, IntegrityViolation
 from continuum.models import Finding, RecoveryMode, Run, StateCheckpoint
 from continuum.storage import SQLiteStorage
 
@@ -2286,3 +2286,123 @@ def test_attest_spiffe_error_and_success_with_stdout_json(
     assert doc["run_id"] == "run_1"
     assert doc["trusted_through_seq"] > 0
     assert doc["workload_identity"]["spiffe_id"] == "spiffe://example.org/ns/prod/sa/worker"
+
+
+# --- cmd_verify action-index and violation-truncation arms (#2576) ---------- #
+
+
+def test_verify_repair_index_requires_index_flag(db: str) -> None:
+    code, out, err = run("--db", db, "verify", "run_1", "--repair-index")
+    assert code == ExitCode.ERROR
+    assert out == ""
+    assert "error: --repair-index requires --index" in err
+
+
+def test_verify_truncates_more_than_twenty_integrity_violations(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _ManyViolationsStorage(SQLiteStorage):
+        def verify_events(self, run_id: str, *, deep: bool = False) -> IntegrityReport:
+            violations = [
+                IntegrityViolation(
+                    kind="hash_mismatch",
+                    run_id=run_id,
+                    sequence=i + 1,
+                    detail=f"detail {i + 1}",
+                )
+                for i in range(22)
+            ]
+            return IntegrityReport(
+                ok=False,
+                checked=25,
+                violations=violations,
+                trusted_through={run_id: 0},
+            )
+
+    monkeypatch.setattr(
+        sys.modules["continuum.cli.main"],
+        "open_storage",
+        lambda _db: _ManyViolationsStorage(db),
+    )
+
+    code, out, err = run("--db", db, "verify", "run_1")
+    assert code == ExitCode.CORRUPTED, err
+    assert "INTEGRITY FAILURE: 22 violation(s)" in out
+    assert "... and 2 more violation(s) omitted, see --json for full list" in out
+    assert "seq 20:" in out
+    assert "seq 21:" not in out
+
+
+def test_verify_action_index_drift_repair_clean_and_no_helper_arms(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _IndexStorage(SQLiteStorage):
+        def __init__(self, path: str, *, drift: int) -> None:
+            super().__init__(path)
+            self._drift = drift
+            self.drift_reads = 0
+
+        def action_index_drift(self) -> int:
+            self.drift_reads += 1
+            return self._drift
+
+        def rebuild_action_index(self) -> int:
+            fixed = self._drift
+            self._drift = 0
+            return fixed
+
+    cli_main = sys.modules["continuum.cli.main"]
+
+    clean_store = _IndexStorage(db, drift=0)
+    monkeypatch.setattr(cli_main, "open_storage", lambda _db: clean_store)
+    code_clean, out_clean, err_clean = run("--db", db, "verify", "run_1", "--index")
+    assert code_clean == ExitCode.OK, err_clean
+    assert "[ok] action index matches the log" in out_clean
+
+    drifted_store = _IndexStorage(db, drift=3)
+    monkeypatch.setattr(cli_main, "open_storage", lambda _db: drifted_store)
+    code_drift, out_drift, err_drift = run("--db", db, "verify", "run_1", "--index")
+    assert code_drift == ExitCode.OK, err_drift
+    assert (
+        "[!!] action index drifted from the log (3 row(s)); run with --repair-index to rebuild it"
+    ) in out_drift
+
+    repair_store = _IndexStorage(db, drift=3)
+    monkeypatch.setattr(cli_main, "open_storage", lambda _db: repair_store)
+    code_repair, out_repair, err_repair = run(
+        "--db", db, "--json", "verify", "run_1", "--index", "--repair-index"
+    )
+    assert code_repair == ExitCode.OK, err_repair
+    assert repair_store.drift_reads == 2
+    assert json.loads(out_repair)["action_index_drift"] == 0
+
+    repair_text_store = _IndexStorage(db, drift=2)
+    monkeypatch.setattr(cli_main, "open_storage", lambda _db: repair_text_store)
+    code_rt, out_rt, err_rt = run("--db", db, "verify", "run_1", "--index", "--repair-index")
+    assert code_rt == ExitCode.OK, err_rt
+    assert "[ok] action index repaired from the log (2 row(s) corrected)" in out_rt
+    assert repair_text_store.drift_reads == 2
+
+    class _NoIndexStorage:
+        def __init__(self, inner: SQLiteStorage) -> None:
+            self._inner = inner
+
+        def get_run(self, run_id: str) -> object:
+            return self._inner.get_run(run_id)
+
+        def verify_events(self, run_id: str, *, deep: bool = False) -> IntegrityReport:
+            return self._inner.verify_events(run_id, deep=deep)
+
+        def read_archived_events(self, run_id: str) -> list[object]:
+            return list(self._inner.read_archived_events(run_id))
+
+        def read_events(self, run_id: str) -> list[object]:
+            return list(self._inner.read_events(run_id))
+
+        def close(self) -> None:
+            self._inner.close()
+
+    monkeypatch.setattr(cli_main, "open_storage", lambda path: _NoIndexStorage(SQLiteStorage(path)))
+    code_no_idx, out_no_idx, err_no_idx = run("--db", db, "verify", "run_1", "--index")
+    assert code_no_idx == ExitCode.OK, err_no_idx
+    assert "[auto] this engine maintains no action index" in out_no_idx
