@@ -740,3 +740,47 @@ def test_spiffe_get_identity_success_and_error_wrapping(monkeypatch) -> None:
     monkeypatch.setattr(prov, "_spiffe_client_cls", lambda: _OsErrorClient)
     with pytest.raises(WorkloadIdentityUnavailableError, match="failed to fetch SPIFFE SVID"):
         prov.get_identity()
+
+
+def test_workload_identity_from_dict_rejects_non_mapping() -> None:
+    with pytest.raises(ValueError, match="workload identity data must be a mapping"):
+        WorkloadIdentity.from_dict(["not", "a", "mapping"])  # type: ignore[arg-type]
+
+
+def test_spiffe_provider_spiffe_client_cls_returns_imported_class(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from types import ModuleType
+
+    class _FakeWorkloadApiClient:
+        pass
+
+    spiffe_pkg = ModuleType("spiffe")
+    workloadapi_pkg = ModuleType("spiffe.workloadapi")
+    client_mod = ModuleType("spiffe.workloadapi.workload_api_client")
+    client_mod.WorkloadApiClient = _FakeWorkloadApiClient  # type: ignore[attr-defined]
+    spiffe_pkg.workloadapi = workloadapi_pkg  # type: ignore[attr-defined]
+    workloadapi_pkg.workload_api_client = client_mod  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "spiffe", spiffe_pkg)
+    monkeypatch.setitem(sys.modules, "spiffe.workloadapi", workloadapi_pkg)
+    monkeypatch.setitem(sys.modules, "spiffe.workloadapi.workload_api_client", client_mod)
+
+    provider = SpiffeIdentityProvider(socket_path="unix:///tmp/spire-agent.sock")
+    assert provider._spiffe_client_cls() is _FakeWorkloadApiClient
+
+
+def test_spiffe_provider_verify_identity_rejects_malformed_spiffe_id() -> None:
+    provider = SpiffeIdentityProvider(trust_domain="example.org")
+    ident = WorkloadIdentity("spiffe://example.org/sa/agent")
+    object.__setattr__(ident, "spiffe_id", "not-a-spiffe-id")
+    assert provider.verify_identity(ident) is False
+
+
+def test_resolve_workload_provider_returns_instance_unchanged() -> None:
+    fake = FakeWorkloadIdentityProvider("spiffe://example.org/sa/agent")
+    assert resolve_workload_provider(fake) is fake
+
+    spiffe = SpiffeIdentityProvider(socket_path="unix:///tmp/spire-agent.sock")
+    assert resolve_workload_provider(spiffe) is spiffe
