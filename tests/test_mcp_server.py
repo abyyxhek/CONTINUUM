@@ -3416,3 +3416,41 @@ async def test_intercept_action_ledger_error_raises_tool_error(
             {"run_id": "run_1", "action_type": "invoice.send", "arguments": {"id": 1}},
             context=_ctx(TEST_CLIENT),
         )
+
+
+@pytest.mark.asyncio
+async def test_validate_and_resume_fallback_on_constraint_pins_error(
+    server_ctx: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server, _ = server_ctx
+    await seed_run(server)
+
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("recovery context unavailable")
+
+    monkeypatch.setattr("continuum.checkpoint.context.build_recovery_context", _boom)
+
+    expected = {"pins": {}, "flagged": [], "grace_seconds": None}
+    validate_payload = await call(server, "continuum_validate", run_id="run_1")
+    resume_payload = await call(server, "continuum_resume", run_id="run_1")
+    assert validate_payload["constraint_pins"] == expected
+    assert resume_payload["constraint_pins"] == expected
+
+
+@pytest.mark.asyncio
+async def test_validate_and_resume_fallback_on_liveness_advisory_error(
+    server_ctx: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server, _ = server_ctx
+    await seed_run(server)
+
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("liveness unavailable")
+
+    monkeypatch.setattr("continuum.recovery.health.advisory_for_storage", _boom)
+
+    expected = {"breached": False, "silence_seconds": None}
+    validate_payload = await call(server, "continuum_validate", run_id="run_1")
+    resume_payload = await call(server, "continuum_resume", run_id="run_1")
+    assert validate_payload["liveness"] == expected
+    assert resume_payload["liveness"] == expected
