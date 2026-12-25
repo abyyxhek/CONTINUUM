@@ -392,3 +392,36 @@ def test_parse_repair_plan_reads_the_repairs_alias() -> None:
     assert len(plan.steps) == 2
     assert plan.steps[1].kind is RepairKind.REVALIDATE_DEPENDENCY
     assert overrides["dependency_versions"] == {"pandas": "2.2"}
+
+
+def test_clone_run_to_sandbox_skips_failing_checkpoint_copy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failing checkpoint copy during sandbox cloning is skipped, not fatal."""
+    db = str(tmp_path / "sim_cp_fail.db")
+    with SQLiteStorage(db) as store:
+        store.create_run_started(Run(run_id="run_cp_fail", goal="Survive bad checkpoint copy"))
+        CheckpointManager(store).checkpoint("run_cp_fail", reason="cp_bad")
+        CheckpointManager(store).checkpoint("run_cp_fail", reason="cp_good")
+
+        orig_put_checkpoint = SQLiteStorage.put_checkpoint
+        failed_reasons: list[str] = []
+        copied_reasons: list[str | None] = []
+
+        def flaky_put_checkpoint(self: SQLiteStorage, checkpoint: object) -> object:
+            reason = getattr(checkpoint, "reason", None)
+            if reason == "cp_bad":
+                failed_reasons.append("cp_bad")
+                raise RuntimeError("simulated checkpoint copy failure")
+            result = orig_put_checkpoint(self, checkpoint)  # type: ignore[arg-type]
+            copied_reasons.append(reason)
+            return result
+
+        monkeypatch.setattr(SQLiteStorage, "put_checkpoint", flaky_put_checkpoint)
+        outcome = simulate_recovery(store, "run_cp_fail", plan=RepairPlan(steps=[]))
+
+    assert failed_reasons == ["cp_bad"]
+    assert "cp_good" in copied_reasons
+    assert outcome.run_id == "run_cp_fail"
+    assert outcome.step_results == ()
