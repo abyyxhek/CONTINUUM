@@ -24,7 +24,7 @@ from continuum.checkpoint import CheckpointManager
 from continuum.cli import ExitCode, main
 from continuum.cli.exitcodes import exit_code_for
 from continuum.environment import StaticProvider, capture
-from continuum.events import EventType
+from continuum.events import Event, EventType
 from continuum.models import Finding, RecoveryMode, Run, StateCheckpoint
 from continuum.storage import SQLiteStorage
 
@@ -2088,3 +2088,69 @@ def test_resume_advisory_and_lesson_fallbacks(db: str, monkeypatch: pytest.Monke
     )
     assert code_repair != ExitCode.ERROR, err_repair
     assert "Repair plan recorded" in err_repair
+
+
+# --- cmd_provenance fallback, subagent, and compaction summary (#2578) ------ #
+
+
+def test_provenance_falls_back_to_read_events_when_read_all_events_raises(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _ReadAllFailsStorage(SQLiteStorage):
+        def __init__(self, path: str) -> None:
+            super().__init__(path)
+            self.used_fallback = False
+
+        def read_all_events(self, run_id: str) -> list[Event]:
+            raise RuntimeError("archive unavailable")
+
+        def read_events(self, run_id: str) -> list[Event]:
+            self.used_fallback = True
+            return super().read_events(run_id)
+
+    fallback_store = _ReadAllFailsStorage(db)
+    monkeypatch.setattr(
+        sys.modules["continuum.cli.main"], "open_storage", lambda _db: fallback_store
+    )
+
+    code, out, err = run("--db", db, "provenance", "run_1")
+    assert code == ExitCode.OK, err
+    assert fallback_store.used_fallback is True
+    assert "provenance DAG" in out
+    assert "EVIDENCE_ADDED:paper_128" in out
+
+
+def test_provenance_text_renders_subagent_span_line(db: str) -> None:
+    with SQLiteStorage(db) as store:
+        store.append_event(
+            "run_1",
+            EventType.SUBAGENT_SPAWNED,
+            {"subagent_run_id": "sub_12345678", "task_description": "Verify sub-task"},
+        )
+        store.append_event(
+            "run_1",
+            EventType.SUBAGENT_COMPLETED,
+            {"subagent_run_id": "sub_12345678", "result_summary": "done"},
+        )
+
+    code, out, err = run("--db", db, "provenance", "run_1")
+    assert code == ExitCode.OK, err
+    assert "subagent sub_1234  status=completed" in out
+
+
+def test_provenance_text_skips_non_numeric_compacted_events_in_summary(db: str) -> None:
+    with SQLiteStorage(db) as store:
+        store.append_event(
+            "run_1",
+            EventType.PRECOMPACT_HOOK,
+            {"retained_events": 1, "compacted_events": "bad-count"},
+        )
+        store.append_event(
+            "run_1",
+            EventType.PRECOMPACT_HOOK,
+            {"retained_events": 2, "compacted_events": 4},
+        )
+
+    code, out, err = run("--db", db, "provenance", "run_1")
+    assert code == ExitCode.OK, err
+    assert "context compacted: 2 compaction(s), 4 pre-compaction event(s) summarised" in out
