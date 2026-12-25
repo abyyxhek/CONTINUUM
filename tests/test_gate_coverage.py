@@ -207,3 +207,85 @@ def test_second_model_config_non_object_section_is_refused(tmp_path: Path) -> No
     path = _write(tmp_path / "gate.json", {"second_model": "wide open"})
     with pytest.raises(GateConfigError, match="must be an object"):
         load_second_model_config(path)
+
+
+def test_decide_core_gate_config_error_refuses(monkeypatch: pytest.MonkeyPatch) -> None:
+    from continuum import gate
+
+    def _boom(_template: str, _tool_input: object) -> str:
+        raise GateConfigError("bad template")
+
+    monkeypatch.setattr(gate, "render_key", _boom)
+    decision = gate._decide_core(
+        {"my_tool": {"key_template": "{id}"}},
+        "my_tool",
+        {"id": "1"},
+        run_id="run-1",
+        actions_by_key={},
+    )
+    assert decision.allow is False
+    assert "gate configuration error: bad template" in decision.reason
+
+
+def test_decide_core_memory_foreign_lookup_exception_falls_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from continuum import gate
+
+    calls: list[tuple[str, str]] = []
+
+    class _FailingStorage:
+        supports_action_index = True
+
+        def foreign_action(self, key: str, *, exclude_run: str) -> object:
+            calls.append((key, exclude_run))
+            raise RuntimeError("index offline")
+
+    monkeypatch.setattr(gate, "is_memory_key", lambda _key: True)
+    decision = gate._decide_core(
+        {"mem_tool": {"key_template": "{id}"}},
+        "mem_tool",
+        {"id": "k1"},
+        run_id="run-1",
+        actions_by_key={},
+        storage=_FailingStorage(),
+    )
+    assert len(calls) == 1
+    assert calls[0][1] == "run-1"
+    assert decision.allow is False
+    assert "has no ledger claim" in decision.reason
+
+
+def test_decide_core_memory_unknown_and_closed_status_refuse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from continuum import gate
+    from continuum.models import ActionStatus
+
+    monkeypatch.setattr(gate, "is_memory_key", lambda _key: True)
+    config = {"mem_tool": {"action_type": "mem_write", "key_template": "{id}"}}
+    expected_key = gate._expected_key("mem_write", "run-1", "k1")
+
+    unknown_action = SimpleNamespace(status=ActionStatus.UNKNOWN, external_id=None)
+    decision_unknown = gate._decide_core(
+        config,
+        "mem_tool",
+        {"id": "k1"},
+        run_id="run-1",
+        actions_by_key={expected_key: unknown_action},
+    )
+    assert decision_unknown.allow is False
+    assert "unknown outcome" in decision_unknown.reason
+
+    closed_action = SimpleNamespace(status=ActionStatus.FAILED, external_id=None)
+    decision_closed = gate._decide_core(
+        config,
+        "mem_tool",
+        {"id": "k1"},
+        run_id="run-1",
+        actions_by_key={expected_key: closed_action},
+    )
+    assert decision_closed.allow is False
+    assert "is closed" in decision_closed.reason
